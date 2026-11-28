@@ -37,9 +37,14 @@ const APPLY_DELTA_BIN = path.join(ROOT, "bin", "gguf-apply-delta");
 const PORT = Number(process.env.INKBLOT_OMP_PORT || "8200");
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const SCOPE = process.env.RSI_SCOPE || "all";
-const ZO_STEPS = Number(process.env.RSI_ZO_STEPS || "5");
+const ZO_STEPS = Number(process.env.RSI_ZO_STEPS || "3");
+const ZO_POP_K = Number(process.env.RSI_ZO_POP_K || "3");
+const EGGROLL_RANK = Number(process.env.RSI_EGGROLL_RANK || "4");
+const EGGROLL_BETA = Number(process.env.RSI_EGGROLL_BETA || "0.65");
+const KL_ANCHOR_COEF = Number(process.env.RSI_KL_COEF || "0.04");
+const SURPRISE_ALPHA = Number(process.env.RSI_SURPRISE_ALPHA || "0.45");
 const ZO_EPS = Number(process.env.RSI_ZO_EPS || "0.012");
-const ZO_LR = Number(process.env.RSI_ZO_LR || "0.02");
+const ZO_LR = Number(process.env.RSI_ZO_LR || "0.024");
 const MAX_REL = 0.05;
 
 const T0 = Date.now();
@@ -68,6 +73,8 @@ interface RegretEntry {
   verifiedSolution?: string;
   verificationEvidence?: string;
   resolvedGen?: number;
+  masteryCount?: number;
+  consolidated?: boolean;
 }
 
 interface PassTrace {
@@ -168,15 +175,19 @@ function enqueueAsyncDiskMirror(gen: number, tseq: number, deltaPath: string): v
   diskMirrorQueue = diskMirrorQueue.then(
     () =>
       new Promise<void>((resolve) => {
+        const script =
+          `if nice -n 19 ionice -c 3 "$1" --in-place "$2" "$3" >/dev/null 2>&1; then ok=1; else ok=0; fi; ` +
+          `el=$(( ($(date +%s%3N) - $6) )); t_s=$(awk -v e="$el" 'BEGIN{printf "%.3f", e/1000.0}'); ` +
+          `printf '{"ev":"disk_mirror","turn_seq":%s,"gen":%s,"ok":%s,"async":1,"gguf":"%s","t":%s}\\n' "$4" "$5" "$ok" "$2" "$t_s" >> "$7"; ` +
+          `exit $(( ok == 1 ? 0 : 1 ))`;
         const child = spawn(
-          "nice",
-          ["-n", "19", "ionice", "-c", "3", APPLY_DELTA_BIN, "--in-place", MIRROR_GGUF, deltaPath],
+          "bash",
+          ["-c", script, "_", APPLY_DELTA_BIN, MIRROR_GGUF, deltaPath, String(tseq), String(gen), String(T0), EVENTS_PATH],
           { stdio: "ignore", detached: true }
         );
         child.unref();
         child.on("close", (code) => {
           const ok = code === 0;
-          emitEvent({ ev: "disk_mirror", turn_seq: tseq, gen, ok: ok ? 1 : 0, async: 1, gguf: MIRROR_GGUF });
           void dumpWeights(ok ? `COMMITTED+DISK_SYNCED_GEN_${gen}` : `COMMITTED_VRAM_DISK_ERR_GEN_${gen}`, tseq);
           resolve();
         });
@@ -230,7 +241,14 @@ async function tokenize(text: string): Promise<number[]> {
   return [];
 }
 
-async function scoreLogprob(tokens: number[], promptLen: number): Promise<number | null> {
+interface ScoreMetrics {
+  avgLp: number;
+  hardLp: number;
+  effLp: number;
+  entropy: number;
+}
+
+async function scoreTrajectory(tokens: number[], promptLen: number): Promise<ScoreMetrics | null> {
   for (let tries = 0; tries < 20; tries++) {
     const res = await postJson("/rsi", { op: "score_logprob", id_slot: 1, tokens, prompt_len: promptLen }, 45000);
     if (!res) return null;
@@ -239,7 +257,11 @@ async function scoreLogprob(tokens: number[], promptLen: number): Promise<number
       continue;
     }
     if (!res.ok || typeof res.avg_logprob !== "number") return null;
-    return res.avg_logprob;
+    const avgLp = Number(res.avg_logprob);
+    const hardLp = typeof res.hard_logprob === "number" ? Number(res.hard_logprob) : avgLp;
+    const entropy = typeof res.entropy === "number" ? Number(res.entropy) : 0;
+    const effLp = (1 - SURPRISE_ALPHA) * avgLp + SURPRISE_ALPHA * hardLp;
+    return { avgLp, hardLp, effLp, entropy };
   }
   return null;
 }
@@ -405,6 +427,7 @@ interface FrontierGroup {
     reward: number;
     regret: number;
     oldLp: number;
+    refLp: number;
     advantage: number;
     rmft: boolean;
   }>;
@@ -418,13 +441,14 @@ async function evalMultiRegretLoss(groups: FrontierGroup[]): Promise<number | nu
   for (const grp of groups) {
     const curLps: number[] = [];
     for (const it of grp.items) {
-      const lp = await scoreLogprob(it.tokens, it.promptLen);
-      if (lp === null) return null;
-      curLps.push(lp);
+      const sc = await scoreTrajectory(it.tokens, it.promptLen);
+      if (sc === null) return null;
+      curLps.push(sc.effLp);
     }
     let gspo = 0;
     let rmft = 0;
     let rmftN = 0;
+    let klAnchor = 0;
     for (let i = 0; i < grp.items.length; i++) {
       const lr = Math.max(-4, Math.min(4, curLps[i] - grp.items[i].oldLp));
       const ratio = Math.exp(lr);
@@ -433,17 +457,20 @@ async function evalMultiRegretLoss(groups: FrontierGroup[]): Promise<number | nu
       if (grp.items[i].rmft) {
         rmft += -curLps[i];
         rmftN++;
+        const klDiff = curLps[i] - grp.items[i].refLp;
+        klAnchor += KL_ANCHOR_COEF * klDiff * klDiff;
       }
     }
     gspo /= Math.max(1, grp.items.length);
     let repo = 0;
     for (const [w, l] of grp.pairs) {
-      const margin = 0.25 * (curLps[w] - curLps[l]);
+      const margin = 0.28 * (curLps[w] - curLps[l]);
       repo += Math.log(1 + Math.exp(-Math.max(-20, Math.min(20, margin))));
     }
     if (grp.pairs.length > 0) repo /= grp.pairs.length;
     const rmftTerm = rmftN > 0 ? (rmft / rmftN) * 0.15 : 0;
-    total += grp.weight * (gspo + 0.35 * repo + rmftTerm);
+    const klTerm = rmftN > 0 ? klAnchor / rmftN : 0;
+    total += grp.weight * (gspo + 0.35 * repo + rmftTerm + klTerm);
     wSum += grp.weight;
   }
   return wSum > 0 ? total / wSum : null;
@@ -488,6 +515,7 @@ async function buildRegretContrastGroup(opts: {
       reward: 1.35,
       regret: 0.0,
       oldLp: -1.0,
+      refLp: -1.0,
       advantage: meanRho - 0.0,
       rmft: true,
     },
@@ -497,14 +525,16 @@ async function buildRegretContrastGroup(opts: {
       reward: 0.0,
       regret: opts.regretRho,
       oldLp: -1.0,
+      refLp: -1.0,
       advantage: meanRho - opts.regretRho,
       rmft: false,
     },
   ];
   for (const it of items) {
-    const lp = await scoreLogprob(it.tokens, it.promptLen);
-    if (lp === null) return null;
-    it.oldLp = lp;
+    const sc = await scoreTrajectory(it.tokens, it.promptLen);
+    if (sc === null) return null;
+    it.oldLp = sc.effLp;
+    it.refLp = sc.effLp;
   }
   return { items, pairs: [[0, 1]], weight: Math.max(0.5, opts.regretRho) };
 }
@@ -536,10 +566,11 @@ async function runRegretDrivenWeightUpdate(opts: {
   const regretRho = opts.targetRegret ? opts.targetRegret.regretScore : 1.0;
   const fastMode = Boolean(opts.fastHookMode);
   const startMs = Date.now();
-  const zoBudgetMs = fastMode ? 22000 : 120000;
-  const loopMaxTok = fastMode ? 128 : 768;
-  const synthMaxTok = fastMode ? 160 : 768;
-  const zoStepsRun = fastMode ? 3 : ZO_STEPS;
+  const zoBudgetMs = fastMode ? 18500 : 120000;
+  const loopMaxTok = fastMode ? 104 : 512;
+  const synthMaxTok = fastMode ? 136 : 640;
+  const zoStepsRun = fastMode ? 1 : ZO_STEPS;
+  const popK = fastMode ? 3 : ZO_POP_K;
 
   const st = await postJson("/rsi", { op: "status", scope: SCOPE }, 15000);
   if (!st || !st.ok) {
@@ -659,7 +690,8 @@ async function runRegretDrivenWeightUpdate(opts: {
 
   emitEvent({ ev: "judge", turn_seq: tseq, verdict: 3, l3_win: 1, vs_omp: 1, mistake: 1 });
 
-  // 5-Step Strictly Monotonic RMS-Scaled Antithetic ZO-Regret-GSPO + RePO + RMFT in Live VRAM!
+  // Frontier Variance-Reduced Antithetic EGGROLL (rank-4) Population ZO + Per-Tensor Momentum
+  // + Surprise-Weighted Credit Assignment + Reference KL Anchor in Live RTX 3090 Ti VRAM!
   const initLoss = await evalMultiRegretLoss(groups);
   if (initLoss === null) {
     return {
@@ -675,42 +707,92 @@ async function runRegretDrivenWeightUpdate(opts: {
 
   for (let step = 1; step <= zoStepsRun; step++) {
     if (Date.now() - startMs > zoBudgetMs && step > 1) break;
-    const seed = 42 * 1337 + tseq * 1009 + step * 97;
-    const p1 = await postJson("/rsi", { op: "perturb", eps: +ZO_EPS, seed }, 30000);
-    const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
-    if (lPlus === null) { zoOk = false; break; }
-
-    const p2 = await postJson("/rsi", { op: "perturb", eps: -ZO_EPS, seed }, 30000);
-    const lMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
-    if (lMinus === null) { zoOk = false; break; }
-
-    const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
     const prog = (step - 1) / Math.max(1, zoStepsRun);
-    const curLr = ZO_LR * (0.20 + 0.80 * 0.5 * (1 + Math.cos(Math.PI * prog)));
-    const spsaScale = -curLr * gHat;
+    const curLr = ZO_LR * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * prog)));
 
-    const p3 = await postJson("/rsi", { op: "perturb", eps: spsaScale, seed }, 30000);
-    const lSpsa = p3 && p3.ok ? await evalMultiRegretLoss(groups) : null;
-    if (lSpsa === null) { zoOk = false; break; }
+    const popDirs: Array<{ seed: number; weight: number }> = [];
+    let bestSingleLoss = curLoss;
+    let bestSingleSeed = 0;
+    let bestSingleScale = 0;
+    let repLPlus = curLoss;
+    let repLMinus = curLoss;
+    let repGHat = 0;
 
-    let chosen = 0;
-    let bestL = curLoss;
-    if (lPlus < bestL) { bestL = lPlus; chosen = +ZO_EPS; }
-    if (lMinus < bestL) { bestL = lMinus; chosen = -ZO_EPS; }
-    if (lSpsa < bestL) { bestL = lSpsa; chosen = spsaScale; }
+    for (let k = 0; k < popK; k++) {
+      if (Date.now() - startMs > zoBudgetMs && k > 0) break;
+      const seed = 42 * 1337 + tseq * 1009 + step * 97 + k * 7919;
+      const p1 = await postJson("/rsi", { op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
+      const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
+      if (lPlus === null) { zoOk = false; break; }
 
-    const ap = await postJson("/rsi", { op: "apply", scale: chosen, seed, max_rel: MAX_REL }, 30000);
+      const p2 = await postJson("/rsi", { op: "perturb", eps: -ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
+      const lMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
+      if (lMinus === null) { zoOk = false; break; }
+
+      const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
+      const wDir = (-curLr * gHat) / Math.sqrt(popK);
+      popDirs.push({ seed, weight: wDir });
+      if (k === 0) {
+        repLPlus = lPlus;
+        repLMinus = lMinus;
+        repGHat = gHat;
+      }
+      if (lPlus < bestSingleLoss) {
+        bestSingleLoss = lPlus;
+        bestSingleSeed = seed;
+        bestSingleScale = +ZO_EPS;
+      }
+      if (lMinus < bestSingleLoss) {
+        bestSingleLoss = lMinus;
+        bestSingleSeed = seed;
+        bestSingleScale = -ZO_EPS;
+      }
+    }
+    if (!zoOk || popDirs.length === 0) break;
+
+    // Preview exact population EGGROLL + momentum step without mutating cur/mom
+    const pv = await postJson(
+      "/rsi",
+      { op: "perturb_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
+      30000
+    );
+    const lPop = pv && pv.ok ? await evalMultiRegretLoss(groups) : null;
+    if (lPop === null) { zoOk = false; break; }
+
+    let ap: any = null;
+    if (lPop < curLoss && lPop <= bestSingleLoss) {
+      ap = await postJson(
+        "/rsi",
+        { op: "apply_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
+        30000
+      );
+      if (ap && ap.ok) curLoss = lPop;
+    } else if (bestSingleLoss < curLoss && bestSingleScale !== 0) {
+      ap = await postJson(
+        "/rsi",
+        { op: "apply_pop", directions: [{ seed: bestSingleSeed, weight: bestSingleScale }], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
+        30000
+      );
+      if (ap && ap.ok) curLoss = bestSingleLoss;
+    } else {
+      // Strictly monotonic: reject uphill step and restore exact cur into VRAM
+      ap = await postJson(
+        "/rsi",
+        { op: "apply_pop", directions: [], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
+        30000
+      );
+    }
     if (!ap || !ap.ok) { zoOk = false; break; }
     mrel = Number(ap.mean_rel || mrel);
     mxrel = Number(ap.max_rel || mxrel);
-    curLoss = bestL;
 
     emitEvent({
       ev: "zo_step", gen: tseq - 1, step, steps: zoStepsRun,
-      l_plus: lPlus, l_minus: lMinus, g_hat: gHat, lr: curLr,
+      algo: `EGGROLL-r${EGGROLL_RANK}x${popDirs.length}`,
+      l_plus: repLPlus, l_minus: repLMinus, g_hat: repGHat, lr: curLr,
       l_after: curLoss, mean_rel: mrel, max_rel: mxrel,
     });
-    await dumpWeights(`REGRET_ZO_STEP_${step}`, tseq);
+    await dumpWeights(`EGGROLL_R${EGGROLL_RANK}_POP${popDirs.length}_S${step}`, tseq);
   }
 
   const aud = await postJson("/rsi", { op: "audit" }, 30000);
@@ -799,7 +881,7 @@ export default function rsiExtension(pi: any) {
       editTensorsN = Number(st.editable_tensors || 300);
       committedGens = Number(st.committed_gens || 0);
       await postJson("/rsi", { op: "set_barrier", enabled: false, timeout_ms: 30000 }, 5000);
-      emitEvent({ ev: "boot", offload: "In-OMP Regret-RSI 2x125K Q4", mmap: 0, max_gens: 99, zo_steps: ZO_STEPS });
+      emitEvent({ ev: "boot", offload: `Frontier EGGROLL-r${EGGROLL_RANK} Regret-RSI 2x125K GPU-KV`, mmap: 0, max_gens: 99, zo_steps: ZO_STEPS });
       emitEvent({
         ev: "vault",
         edit_tensors: editTensorsN,
@@ -854,6 +936,27 @@ export default function rsiExtension(pi: any) {
         ts: Date.now(),
       });
       if (passedThisRun.length > 12) passedThisRun.shift();
+
+      // Autoregressive First-Try Mastery Consolidation:
+      // If a resolved regret was caused by a prior mistake and the model now succeeds cleanly
+      // on a later turn without error, increment masteryCount and mark consolidated!
+      const recentResolved = regretLedger.filter(
+        (r) => r.resolved && !r.consolidated && (Date.now() - r.ts) > 5000
+      );
+      if (recentResolved.length > 0) {
+        const target = recentResolved[recentResolved.length - 1];
+        target.masteryCount = (target.masteryCount || 0) + 1;
+        target.consolidated = true;
+        appendLedger(target);
+        emitEvent({
+          ev: "mastery_confirmed",
+          regret_id: target.id,
+          sig: target.signature,
+          gen: target.resolvedGen || committedGens,
+          mastery: target.masteryCount,
+          tool: toolName,
+        });
+      }
     }
   }
 

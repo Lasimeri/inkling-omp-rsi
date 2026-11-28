@@ -1,5 +1,5 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a904026..a7ef78c 100644
+index a904026..ee4fa9b 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -12,6 +12,7 @@
@@ -70,7 +70,7 @@ index a904026..a7ef78c 100644
                      std::vector<server_slot *> child_slots;
                      if (task.is_parent()) {
                          // try getting free slots for all child tasks
-@@ -3382,6 +3404,209 @@ private:
+@@ -3382,6 +3404,248 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -152,8 +152,9 @@ index a904026..a7ef78c 100644
 +                        } else {
 +                            float eps = req.value("eps", 0.002f);
 +                            uint64_t seed = req.value("seed", (uint64_t)42);
-+                            rsi_engine.perturb(eps, seed);
-+                            res->data = json{{"ok", true}, {"eps", eps}, {"seed", seed}};
++                            int rank = req.value("rank", 4);
++                            rsi_engine.perturb(eps, seed, rank);
++                            res->data = json{{"ok", true}, {"eps", eps}, {"seed", seed}, {"rank", rank}};
 +                        }
 +                    } else if (op == "apply") {
 +                        if (any_busy) {
@@ -162,9 +163,40 @@ index a904026..a7ef78c 100644
 +                            float scale = req.value("scale", 0.0f);
 +                            uint64_t seed = req.value("seed", (uint64_t)42);
 +                            float max_rel = req.value("max_rel", 0.05f);
++                            int rank = req.value("rank", 4);
 +                            double mrel = 0.0, mxrel = 0.0;
-+                            rsi_engine.apply(scale, seed, max_rel, mrel, mxrel);
-+                            res->data = json{{"ok", true}, {"mean_rel", mrel}, {"max_rel", mxrel}};
++                            rsi_engine.apply(scale, seed, max_rel, mrel, mxrel, rank);
++                            res->data = json{{"ok", true}, {"mean_rel", mrel}, {"max_rel", mxrel}, {"rank", rank}};
++                        }
++                    } else if (op == "perturb_pop" || op == "apply_pop") {
++                        if (any_busy) {
++                            res->data = json{{"ok", false}, {"busy", true}};
++                        } else {
++                            int rank = req.value("rank", 4);
++                            float beta = req.value("beta", 0.65f);
++                            float max_rel = req.value("max_rel", 0.05f);
++                            std::vector<std::pair<uint64_t, float>> dirs;
++                            if (req.contains("directions") && req["directions"].is_array()) {
++                                for (const auto & item : req["directions"]) {
++                                    if (!item.is_object()) continue;
++                                    uint64_t s = item.value("seed", (uint64_t)42);
++                                    float w = item.value("weight", 0.0f);
++                                    dirs.push_back({s, w});
++                                }
++                            }
++                            double mrel = 0.0, mxrel = 0.0, mnorm = 0.0;
++                            bool do_commit = (op == "apply_pop");
++                            rsi_engine.step_population(dirs, rank, beta, max_rel, do_commit, mrel, mxrel, mnorm);
++                            res->data = json{
++                                {"ok", true},
++                                {"committed", do_commit},
++                                {"rank", rank},
++                                {"beta", beta},
++                                {"n_dirs", (int)dirs.size()},
++                                {"mean_rel", mrel},
++                                {"max_rel", mxrel},
++                                {"mom_norm", mnorm},
++                            };
 +                        }
 +                    } else if (op == "restore") {
 +                        if (any_busy) {
@@ -269,8 +301,15 @@ index a904026..a7ef78c 100644
 +                            if (id_slot >= 0 && id_slot < (int)slots.size()) {
 +                                slots[id_slot].prompt.tokens.clear();
 +                            }
-+                            double avg_lp = server_rsi_engine::score_logprob(ctx_tgt, vocab, id_slot, toks, prompt_len);
-+                            res->data = json{{"ok", true}, {"avg_logprob", avg_lp}, {"n_tokens", (int)toks.size()}};
++                            auto sr = server_rsi_engine::score_logprob(ctx_tgt, vocab, id_slot, toks, prompt_len);
++                            res->data = json{
++                                {"ok", sr.ok},
++                                {"avg_logprob", sr.avg_lp},
++                                {"hard_logprob", sr.hard_lp},
++                                {"entropy", sr.entropy},
++                                {"scored", sr.scored},
++                                {"n_tokens", (int)toks.size()},
++                            };
 +                        }
 +                    } else {
 +                        res->data = json{{"ok", false}, {"error", "unknown op"}};
@@ -280,7 +319,7 @@ index a904026..a7ef78c 100644
          }
  
          return true;
-@@ -3519,6 +3744,12 @@ private:
+@@ -3519,6 +3783,12 @@ private:
      }
  
      void update_slots() {
@@ -293,7 +332,7 @@ index a904026..a7ef78c 100644
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
          int64_t t_start = ggml_time_us();
-@@ -4782,6 +5013,7 @@ private:
+@@ -4782,6 +5052,7 @@ private:
  
          auto accept_special_token = [&](server_slot & slot, llama_token token) {
              return params_base.special ||
@@ -301,7 +340,7 @@ index a904026..a7ef78c 100644
                  slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
          };
  
-@@ -6656,6 +6888,29 @@ void server_routes::init_routes() {
+@@ -6656,6 +6927,29 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

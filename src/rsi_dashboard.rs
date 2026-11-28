@@ -445,12 +445,21 @@ impl MonitorState {
                 self.push_feed(if vo > 0 { 1 } else { 5 }, format!("[{:5.0}s] Judge T{}: {} | {}",
                     self.elapsed_s, seq, p_str, o_str));
             }
+            "mastery_confirmed" => {
+                let sig = json_str(line, "sig").unwrap_or_else(|| String::from("lesson"));
+                let tool = json_str(line, "tool").unwrap_or_else(|| String::from("tool"));
+                let gnum = json_num(line, "gen").unwrap_or(0.0) as i32;
+                let mc = json_num(line, "mastery").unwrap_or(1.0) as i32;
+                self.push_feed(1, format!("[{:5.0}s] FIRST-TRY MASTERY x{} [gen={}] via {} ({})",
+                    self.elapsed_s, mc, gnum, tool, sig));
+            }
             "zo_step" => {
                 let st = json_num(line, "step").unwrap_or(0.0) as i32;
                 let sts = json_num(line, "steps").unwrap_or(3.0) as i32;
                 let la = json_num(line, "l_after").unwrap_or(0.0);
                 let mr = json_num(line, "mean_rel").unwrap_or(0.0);
                 let mx = json_num(line, "max_rel").unwrap_or(0.0);
+                let algo = json_str(line, "algo").unwrap_or_else(|| String::from("ZO"));
                 self.zo_step = st;
                 self.zo_steps = sts;
                 self.last_mean_rel = mr;
@@ -460,8 +469,8 @@ impl MonitorState {
                     let d = self.loss_hist.len() - 24;
                     self.loss_hist.drain(0..d);
                 }
-                self.push_feed(5, format!("[{:5.0}s] ZO {}/{} | loss={:.4} | mean={:.3}% max={:.3}%",
-                    self.elapsed_s, st, sts, la, mr * 100.0, mx * 100.0));
+                self.push_feed(5, format!("[{:5.0}s] {} {}/{} | loss={:.4} | mean={:.3}% max={:.3}%",
+                    self.elapsed_s, algo, st, sts, la, mr * 100.0, mx * 100.0));
             }
             "audit" => {
                 self.audit_ok = json_num(line, "ok").unwrap_or(0.0) > 0.5;

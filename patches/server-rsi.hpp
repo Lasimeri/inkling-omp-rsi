@@ -29,6 +29,8 @@ struct server_rsi_engine {
         std::string name;
         ggml_tensor * tensor = nullptr;
         size_t ne = 0;
+        int64_t ne0 = 1;
+        int64_t ne1 = 1;
         int layer = -1;
         std::string group;
         double init_norm = 0.0;
@@ -37,6 +39,7 @@ struct server_rsi_engine {
         std::vector<float> orig;
         std::vector<float> cur;
         std::vector<float> scratch;
+        std::vector<float> mom;
         int commit_count = 0;
     };
 
@@ -145,6 +148,71 @@ struct server_rsi_engine {
             uint64_t bits = splitmix64(s);
             for (size_t b = 0; i < n; ++i, ++b) {
                 dst[i] += signed_mag_branchless(mag_bits, bits >> b);
+            }
+        }
+    }
+
+    // EGGROLL structured low-rank outer-product perturbation: dst += (scale / sqrt(rank)) * U @ V^T
+    // Matches per-element RMS == |scale| while confining updates to a rank-r structured subspace on 2D matrices.
+    static void add_eggroll_inplace(
+        float * __restrict dst,
+        int64_t ne0,
+        int64_t ne1,
+        float scale,
+        uint64_t seed,
+        int rank
+    ) {
+        const size_t n = (size_t)(ne0 * ne1);
+        if (rank <= 0 || ne1 <= 1 || ne0 < 16) {
+            add_rademacher_inplace(dst, n, scale, seed);
+            return;
+        }
+        const int r = std::min(rank, 16);
+        uint64_t s = seed ? seed : 0x9e3779b97f4a7c15ULL;
+        const float norm_scale = scale / std::sqrt((float)r);
+
+        // Generate unit Rademacher V[ne0 * r] (L1/L2-resident)
+        std::vector<float> V((size_t)ne0 * (size_t)r);
+        {
+            const size_t v_total = V.size();
+            size_t idx = 0;
+            while (idx < v_total) {
+                uint64_t bits = splitmix64(s);
+                for (int b = 0; b < 64 && idx < v_total; ++b, ++idx) {
+                    V[idx] = ((bits >> b) & 1ULL) ? 1.0f : -1.0f;
+                }
+            }
+        }
+
+        // Stream rows r_idx = 0..ne1-1 using tiny stack U_row[16]
+        float u_row[16];
+        uint64_t u_bits = 0;
+        int u_avail = 0;
+        for (int64_t row = 0; row < ne1; ++row) {
+            for (int k = 0; k < r; ++k) {
+                if (u_avail == 0) {
+                    u_bits = splitmix64(s);
+                    u_avail = 64;
+                }
+                u_row[k] = (u_bits & 1ULL) ? norm_scale : -norm_scale;
+                u_bits >>= 1;
+                u_avail--;
+            }
+            float * __restrict drow = dst + (size_t)row * (size_t)ne0;
+            const float * __restrict vp = V.data();
+            if (r == 4) {
+                const float u0 = u_row[0], u1 = u_row[1], u2 = u_row[2], u3 = u_row[3];
+                for (int64_t col = 0; col < ne0; ++col) {
+                    const float * vc = vp + (size_t)col * 4;
+                    drow[col] += u0 * vc[0] + u1 * vc[1] + u2 * vc[2] + u3 * vc[3];
+                }
+            } else {
+                for (int64_t col = 0; col < ne0; ++col) {
+                    const float * vc = vp + (size_t)col * (size_t)r;
+                    float acc = 0.0f;
+                    for (int k = 0; k < r; ++k) acc += u_row[k] * vc[k];
+                    drow[col] += acc;
+                }
             }
         }
     }
@@ -304,6 +372,8 @@ struct server_rsi_engine {
                 ep.name = kv.first;
                 ep.tensor = kv.second;
                 ep.ne = (size_t)ggml_nelements(kv.second);
+                ep.ne0 = std::max<int64_t>(1, kv.second->ne[0]);
+                ep.ne1 = std::max<int64_t>(1, (int64_t)ep.ne / ep.ne0);
                 ep.layer = parse_layer_idx(kv.first);
                 ep.group = classify_group(kv.first);
                 ep.orig.resize(ep.ne);
@@ -315,6 +385,7 @@ struct server_rsi_engine {
                 ep.init = ep.orig;
                 ep.cur = ep.orig;
                 ep.scratch.resize(ep.ne);
+                ep.mom.assign(ep.ne, 0.0f);
                 total_elems += ep.ne;
                 params.push_back(std::move(ep));
             }
@@ -331,49 +402,100 @@ struct server_rsi_engine {
 
     static inline float tensor_rms_scale(const editable_param & ep) {
         double rms = ep.orig_norm / std::sqrt((double)std::max<size_t>(1, ep.ne));
-        return (float)std::max(1e-4, rms);
+        // Spectral prior: modest 1.25x focus on the 12 recurrent looped core layers (L6..L17)
+        double prior = (ep.layer >= 6 && ep.layer <= 17 && (ep.group == "loop" || ep.group == "router")) ? 1.25 : 1.0;
+        return (float)std::max(1e-4, rms * prior);
     }
 
-    void perturb(float eps, uint64_t seed) {
+    static inline uint64_t tensor_salt(size_t idx) {
+        return (uint64_t)(idx + 1) * 0x9e3779b97f4a7c15ULL;
+    }
+
+    void perturb(float eps, uint64_t seed, int rank = 4) {
         for (size_t idx = 0; idx < params.size(); ++idx) {
             auto & ep = params[idx];
             float scaled_eps = eps * tensor_rms_scale(ep);
             std::memcpy(ep.scratch.data(), ep.cur.data(), ep.ne * sizeof(float));
-            add_rademacher_inplace(ep.scratch.data(), ep.ne, scaled_eps, seed ^ ((uint64_t)(idx + 1) * 0x9e3779b97f4a7c15ULL));
+            add_eggroll_inplace(ep.scratch.data(), ep.ne0, ep.ne1, scaled_eps, seed ^ tensor_salt(idx), rank);
             ggml_backend_tensor_set(ep.tensor, ep.scratch.data(), 0, ep.ne * sizeof(float));
         }
     }
 
-    void apply(float scale, uint64_t seed, float max_rel, double & mean_rel, double & max_rel_seen) {
-        double sum_rel = 0.0, mx = 0.0;
+    // Apply (or preview without mutating cur/mom) a variance-reduced population of EGGROLL directions with momentum.
+    void step_population(
+        const std::vector<std::pair<uint64_t, float>> & dirs,
+        int rank,
+        float beta,
+        float max_rel,
+        bool commit_to_cur,
+        double & mean_rel,
+        double & max_rel_seen,
+        double & mom_norm_out
+    ) {
+        double sum_rel = 0.0, mx = 0.0, mom_sq = 0.0;
+        const float b = std::max(0.0f, std::min(0.95f, beta));
+        const float one_m_b = 1.0f - b;
         for (size_t idx = 0; idx < params.size(); ++idx) {
             auto & ep = params[idx];
-            float scaled_step = scale * tensor_rms_scale(ep);
-            add_rademacher_inplace(ep.cur.data(), ep.ne, scaled_step, seed ^ ((uint64_t)(idx + 1) * 0x9e3779b97f4a7c15ULL));
+            const float rms_s = tensor_rms_scale(ep);
+            std::fill(ep.scratch.begin(), ep.scratch.end(), 0.0f);
+            for (const auto & dw : dirs) {
+                if (std::fabs(dw.second) > 1e-12f) {
+                    add_eggroll_inplace(
+                        ep.scratch.data(), ep.ne0, ep.ne1,
+                        dw.second * rms_s, dw.first ^ tensor_salt(idx), rank
+                    );
+                }
+            }
             double dsq = 0.0;
             for (size_t i = 0; i < ep.ne; ++i) {
-                if (!std::isfinite(ep.cur[i])) ep.cur[i] = ep.orig[i];
-                double d = (double)ep.cur[i] - (double)ep.orig[i];
+                float g = ep.scratch[i];
+                float m_new = (b > 0.0f) ? (b * ep.mom[i] + one_m_b * g) : g;
+                if (!std::isfinite(m_new)) m_new = 0.0f;
+                float cand = ep.cur[i] + m_new;
+                if (!std::isfinite(cand)) cand = ep.orig[i];
+                ep.scratch[i] = cand;
+                if (commit_to_cur) {
+                    ep.mom[i] = m_new;
+                }
+                mom_sq += (double)m_new * (double)m_new;
+                double d = (double)cand - (double)ep.orig[i];
                 dsq += d * d;
             }
             double rel = std::sqrt(dsq) / ep.orig_norm;
             if (rel > (double)max_rel) {
                 float s = (float)((double)max_rel / rel);
                 for (size_t i = 0; i < ep.ne; ++i) {
-                    ep.cur[i] = ep.orig[i] + (ep.cur[i] - ep.orig[i]) * s;
+                    ep.scratch[i] = ep.orig[i] + (ep.scratch[i] - ep.orig[i]) * s;
                 }
                 rel = (double)max_rel;
+            }
+            if (commit_to_cur) {
+                std::memcpy(ep.cur.data(), ep.scratch.data(), ep.ne * sizeof(float));
+                ggml_backend_tensor_set(ep.tensor, ep.cur.data(), 0, ep.ne * sizeof(float));
+            } else {
+                ggml_backend_tensor_set(ep.tensor, ep.scratch.data(), 0, ep.ne * sizeof(float));
             }
             sum_rel += rel;
             if (rel > mx) mx = rel;
         }
         mean_rel = sum_rel / std::max<size_t>(1, params.size());
         max_rel_seen = mx;
-        push_cur();
+        mom_norm_out = std::sqrt(mom_sq);
+    }
+
+    void apply(float scale, uint64_t seed, float max_rel, double & mean_rel, double & max_rel_seen, int rank = 4) {
+        double mom_norm = 0.0;
+        std::vector<std::pair<uint64_t, float>> dirs;
+        if (std::fabs(scale) > 1e-12f) dirs.push_back({seed, scale});
+        step_population(dirs, rank, 0.0f, max_rel, true, mean_rel, max_rel_seen, mom_norm);
     }
 
     void restore() {
-        for (auto & ep : params) ep.cur = ep.orig;
+        for (auto & ep : params) {
+            ep.cur = ep.orig;
+            std::fill(ep.mom.begin(), ep.mom.end(), 0.0f);
+        }
         push_cur();
     }
 
@@ -406,6 +528,7 @@ struct server_rsi_engine {
             }
             if (moved) ep.commit_count++;
             ep.orig = ep.cur;
+            for (float & m : ep.mom) m *= 0.5f;
             double sq = 0.0;
             for (float v : ep.orig) sq += (double)v * (double)v;
             ep.orig_norm = std::sqrt(sq) + 1e-12;
@@ -464,25 +587,36 @@ struct server_rsi_engine {
         return audit_experts() == expert_hash_orig;
     }
 
-    static double score_logprob(
+    struct score_result {
+        double avg_lp = -20.0;
+        double hard_lp = -20.0;
+        double entropy = 0.0;
+        int32_t scored = 0;
+        bool ok = false;
+    };
+
+    static score_result score_logprob(
         llama_context * ctx,
         const llama_vocab * vocab,
         int32_t seq_id,
         const std::vector<llama_token> & tokens,
         int32_t prompt_len
     ) {
+        score_result res;
         const int32_t n_tok = (int32_t)tokens.size();
-        if (n_tok <= 1 || prompt_len >= n_tok) return -20.0;
+        if (n_tok <= 1 || prompt_len >= n_tok) return res;
         const int32_t n_vocab = llama_vocab_n_tokens(vocab);
         llama_memory_t mem = llama_get_memory(ctx);
         llama_memory_seq_rm(mem, seq_id, -1, -1);
 
         llama_batch_ext * b = llama_batch_ext_init(ctx);
-        if (!b) return -20.0;
+        if (!b) return res;
 
         const int32_t step_b = std::max<int32_t>(1, std::min<int32_t>((int32_t)llama_n_batch(ctx), 64));
         double sum_lp = 0.0;
-        int32_t scored = 0;
+        double sum_ent = 0.0;
+        std::vector<double> tok_lps;
+        tok_lps.reserve((size_t)std::max<int32_t>(1, n_tok - prompt_len));
         bool ok = true;
 
         // Fast prefill of prompt prefix [0 .. prompt_len - 2] with 0 output logits
@@ -521,13 +655,35 @@ struct server_rsi_engine {
                 float mx = lg[0];
                 for (int32_t v = 1; v < n_vocab; ++v) if (lg[v] > mx) mx = lg[v];
                 double denom = 0.0;
-                for (int32_t v = 0; v < n_vocab; ++v) denom += (double)std::exp(lg[v] - mx);
-                sum_lp += (double)(lg[wl.second] - mx) - std::log(denom);
-                scored++;
+                double wsum = 0.0;
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    double dv = (double)(lg[v] - mx);
+                    double ev = std::exp(dv);
+                    denom += ev;
+                    wsum += ev * dv;
+                }
+                double logz = std::log(denom);
+                double lp = (double)(lg[wl.second] - mx) - logz;
+                double ent = std::max(0.0, logz - wsum / denom);
+                sum_lp += lp;
+                sum_ent += ent;
+                tok_lps.push_back(lp);
             }
         }
         llama_batch_ext_free(b);
         llama_memory_seq_rm(mem, seq_id, -1, -1);
-        return (ok && scored > 0) ? (sum_lp / (double)scored) : -20.0;
+        if (ok && !tok_lps.empty()) {
+            res.ok = true;
+            res.scored = (int32_t)tok_lps.size();
+            res.avg_lp = sum_lp / (double)res.scored;
+            res.entropy = sum_ent / (double)res.scored;
+            // Surprise-weighted credit assignment: mean of bottom 25% (highest-NLL pivotal decision tokens)
+            size_t k = std::max<size_t>(1, (tok_lps.size() + 3) / 4);
+            std::nth_element(tok_lps.begin(), tok_lps.begin() + k, tok_lps.end());
+            double hard_sum = 0.0;
+            for (size_t i = 0; i < k; ++i) hard_sum += tok_lps[i];
+            res.hard_lp = hard_sum / (double)k;
+        }
+        return res;
     }
 };
