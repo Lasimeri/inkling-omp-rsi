@@ -21,6 +21,16 @@ struct TradeRow {
     sym: String,
     action: String,
     best: String,
+    pos: String,
+    btc_qty: f64,
+    cash: f64,
+    avg_entry: f64,
+    realized: f64,
+    unrealized: f64,
+    buys: i64,
+    sells: i64,
+    closed: i64,
+    wins: i64,
     price: f64,
     move_bps: f64,
     pnl_bps: f64,
@@ -315,8 +325,18 @@ fn load_trades(events_path: &PathBuf) -> Vec<TradeRow> {
             let row = TradeRow {
                 tick,
                 sym: json_str_after(line, "sym").unwrap_or_else(|| String::from("BTC")),
-                action: json_str_after(line, "action").unwrap_or_else(|| String::from("FLAT")),
-                best: json_str_after(line, "best").unwrap_or_else(|| String::from("FLAT")),
+                action: json_str_after(line, "action").unwrap_or_else(|| String::from("HOLD")),
+                best: json_str_after(line, "best").unwrap_or_else(|| String::from("HOLD")),
+                pos: json_str_after(line, "pos").unwrap_or_else(|| String::from("CASH")),
+                btc_qty: json_num_after(line, "btc_qty").unwrap_or(0.0),
+                cash: json_num_after(line, "cash").unwrap_or(10_000.0),
+                avg_entry: json_num_after(line, "avg_entry").unwrap_or(0.0),
+                realized: json_num_after(line, "realized").unwrap_or(0.0),
+                unrealized: json_num_after(line, "unrealized").unwrap_or(0.0),
+                buys: json_num_after(line, "buys").unwrap_or(0.0) as i64,
+                sells: json_num_after(line, "sells").unwrap_or(0.0) as i64,
+                closed: json_num_after(line, "closed").unwrap_or(0.0) as i64,
+                wins: json_num_after(line, "wins").unwrap_or(0.0) as i64,
                 price: json_num_after(line, "price").unwrap_or(0.0),
                 move_bps: json_num_after(line, "move_bps").unwrap_or(0.0),
                 pnl_bps: json_num_after(line, "pnl_bps").unwrap_or(0.0),
@@ -510,12 +530,12 @@ fn render_frame(
         if dd > max_dd_pct {
             max_dd_pct = dd;
         }
-        if tr.action == tr.best || tr.pnl_bps >= 0.0 {
+        if tr.action == tr.best || tr.pnl_bps > 0.0 || (tr.action == "HOLD" && tr.rho_bps < 0.15) {
             hits += 1;
         }
         match tr.action.as_str() {
-            "LONG" => longs += 1,
-            "SHORT" => shorts += 1,
+            "BUY" | "LONG" => longs += 1,
+            "SELL" | "SHORT" => shorts += 1,
             _ => flats += 1,
         }
         total_rho += tr.rho_bps;
@@ -535,9 +555,20 @@ fn render_frame(
     let first_px = trades.first().map(|t| t.price).unwrap_or(last_px);
     let bh_bps = if first_px > 1.0 { (last_px - first_px) / first_px * 10_000.0 } else { 0.0 };
 
+    let last_pos = trades.last().map(|t| t.pos.as_str()).unwrap_or("CASH");
+    let last_qty = trades.last().map(|t| t.btc_qty).unwrap_or(0.0);
+    let last_cash = trades.last().map(|t| t.cash).unwrap_or(start_eq);
+    let last_entry = trades.last().map(|t| t.avg_entry).unwrap_or(0.0);
+    let last_real = trades.last().map(|t| t.realized).unwrap_or(0.0);
+    let last_unr = trades.last().map(|t| t.unrealized).unwrap_or(0.0);
+    let last_buys = trades.last().map(|t| t.buys).unwrap_or(0);
+    let last_sells = trades.last().map(|t| t.sells).unwrap_or(0);
+    let last_closed = trades.last().map(|t| t.closed).unwrap_or(0);
+    let last_wins = trades.last().map(|t| t.wins).unwrap_or(0);
+
     let kpi1 = format!(
-        "EQUITY: $10,000.00 -> ${:.2} ({:+.2} bps) | Buy&Hold: {:+.2} bps | MaxDD: {:.3}%",
-        cur_eq, ret_bps, bh_bps, max_dd_pct
+        "EQUITY: ${:.2} ({:+.2}bps) | CASH: ${:.2} | POS: {} {:+.4}BTC (@${:.1})",
+        cur_eq, ret_bps, last_cash, last_pos, last_qty, last_entry
     );
     push_row(
         &mut buf,
@@ -548,10 +579,16 @@ fn render_frame(
     );
 
     let kpi2 = format!(
-        "TICKS: {} | HIT RATE: {}/{} ({:.1}%) | MIX L:{} S:{} F:{} | REGRET: {:.2}bps (H1:{:.2}->H2:{:.2})",
-        n, hits, n, hit_pct, longs, shorts, flats, avg_rho, h1_avg, h2_avg
+        "REALIZED: ${:+.2} | UNREAL: ${:+.2} | FILLS B:{} S:{} (Win {}/{}) | B&H:{:+.2}bps DD:{:.2}%",
+        last_real, last_unr, last_buys, last_sells, last_wins, last_closed, bh_bps, max_dd_pct
     );
     push_row(&mut buf, "\x1b[1;33m", &kpi2, inner_w, plain);
+
+    let kpi3 = format!(
+        "TICKS:{} | HIT:{}/{} ({:.0}%) | ORD B:{} S:{} H:{} | REGRET:{:.2}bps (H1:{:.2}->H2:{:.2})",
+        n, hits, n, hit_pct, longs, shorts, flats, avg_rho, h1_avg, h2_avg
+    );
+    push_row(&mut buf, "\x1b[0;37m", &kpi3, inner_w, plain);
 
     let hit_bar = bar_meter(hit_pct / 100.0, 14);
     let spk_line = format!(
@@ -568,9 +605,9 @@ fn render_frame(
     buf.push_str(reset_c);
 
     // Trade Ledger Header
-    let hdr = "TICK | ACT   | OPT   | BTC PRICE  | MOVE bps | PnL bps | RHO bps |   EQUITY   | JEV    | VERD";
+    let hdr = "TICK | ORD  | OPT  | POS   | BTC PRICE | MOVE bps | REALIZED | UNREAL  |   EQUITY   | VERD";
     push_row(&mut buf, "\x1b[1;37m", hdr, inner_w, plain);
-    let sep = "-----+-------+-------+------------+----------+---------+---------+------------+--------+-----";
+    let sep = "-----+------+------+-------+-----------+----------+----------+---------+------------+-----";
     push_row(&mut buf, "\x1b[0;90m", sep, inner_w, plain);
 
     if trades.is_empty() {
@@ -584,31 +621,37 @@ fn render_frame(
     } else {
         let start_idx = trades.len().saturating_sub(14);
         for tr in &trades[start_idx..] {
-            let is_hit = tr.action == tr.best || tr.pnl_bps >= 0.0;
+            let is_hit = tr.action == tr.best || tr.pnl_bps > 0.0 || (tr.action == "HOLD" && tr.rho_bps < 0.15);
             let verd = if tr.action == tr.best {
                 "OPT"
-            } else if tr.pnl_bps >= 0.0 {
+            } else if tr.pnl_bps > 0.0 {
+                "GAIN"
+            } else if is_hit {
                 "SAFE"
             } else {
                 "MISS"
             };
             let line = format!(
-                "#{:<3} | {:<5} | {:<5} | ${:>9.2} | {:>+8.2} | {:>+7.2} | {:>7.2} | ${:>9.2} | {:<6} | {:<4}",
+                "#{:<3} | {:<4} | {:<4} | {:<5} | ${:>8.2} | {:>+8.2} | ${:>+7.2} | ${:>+6.2} | ${:>9.2} | {:<4}",
                 tr.tick,
                 tr.action,
                 tr.best,
+                tr.pos,
                 tr.price,
                 tr.move_bps,
-                tr.pnl_bps,
-                tr.rho_bps,
+                tr.realized,
+                tr.unrealized,
                 tr.equity,
-                tr.jev_sub,
                 verd
             );
-            let col = if tr.action == tr.best {
+            let col = if tr.action == "BUY" {
                 "\x1b[1;32m"
-            } else if is_hit {
+            } else if tr.action == "SELL" {
+                "\x1b[1;35m"
+            } else if tr.action == tr.best {
                 "\x1b[0;36m"
+            } else if is_hit {
+                "\x1b[0;37m"
             } else {
                 "\x1b[1;31m"
             };
