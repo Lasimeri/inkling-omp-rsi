@@ -516,6 +516,7 @@ async function runRegretDrivenWeightUpdate(opts: {
   verifiedSolution: string;
   verificationEvidence: string;
   targetRegret?: RegretEntry;
+  fastHookMode?: boolean; // keeps turn_end/agent_end hooks strictly under OMP's 30s handler cap!
 }): Promise<{
   ok: boolean;
   committed: boolean;
@@ -533,6 +534,12 @@ async function runRegretDrivenWeightUpdate(opts: {
   turnCounter++;
   const tseq = turnCounter;
   const regretRho = opts.targetRegret ? opts.targetRegret.regretScore : 1.0;
+  const fastMode = Boolean(opts.fastHookMode);
+  const startMs = Date.now();
+  const zoBudgetMs = fastMode ? 22000 : 120000;
+  const loopMaxTok = fastMode ? 128 : 768;
+  const synthMaxTok = fastMode ? 160 : 768;
+  const zoStepsRun = fastMode ? 3 : ZO_STEPS;
 
   const st = await postJson("/rsi", { op: "status", scope: SCOPE }, 15000);
   if (!st || !st.ok) {
@@ -571,7 +578,7 @@ async function runRegretDrivenWeightUpdate(opts: {
     `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/128K tok]`,
     opts.failedAttempt.slice(0, 320)
   );
-  const l1 = await generateSlot1(l1Prompt, 768, 0.0, 42 + tseq * 1009);
+  const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
   thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
   emitEvent({
     ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
@@ -582,7 +589,7 @@ async function runRegretDrivenWeightUpdate(opts: {
     `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
     opts.failedAttempt.slice(0, 320)
   );
-  const l2 = await generateSlot1(l1Prompt, 768, 0.72, 42 + tseq * 1009 + 1);
+  const l2 = await generateSlot1(l1Prompt, loopMaxTok, 0.72, 42 + tseq * 1009 + 1);
   thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
   emitEvent({
     ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
@@ -596,15 +603,15 @@ async function runRegretDrivenWeightUpdate(opts: {
   const synthPrompt =
     `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
     `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
-    `Combine Loop 1 and Loop 2 below into ONE strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
+    `Combine Loop 1 and Loop 2 below into ONE concise, strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
     `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
     `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
-    `[Loop 1 Diagnosis]\n${l1.text.slice(0, 700)}\n\n` +
-    `[Loop 2 Counterfactual]\n${l2.text.slice(0, 700)}\n\n` +
-    `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 450)}\n\n` : ""}` +
-    `Output: (1) Why the first try failed, (2) Exact rule to get it right on the FIRST try, (3) Exact corrected action.<|end_message|>`;
+    `[Loop 1 Diagnosis]\n${l1.text.slice(0, 550)}\n\n` +
+    `[Loop 2 Counterfactual]\n${l2.text.slice(0, 550)}\n\n` +
+    `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 350)}\n\n` : ""}` +
+    `Output concisely: (1) Why first try failed, (2) Exact first-try rule, (3) Exact corrected action.<|end_message|>`;
 
-  const synth = await generateSlot1(synthPrompt, 768, 0.25, 42 + tseq * 1009 + 2);
+  const synth = await generateSlot1(synthPrompt, synthMaxTok, 0.25, 42 + tseq * 1009 + 2);
   thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
   emitEvent({
     ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
@@ -630,9 +637,11 @@ async function runRegretDrivenWeightUpdate(opts: {
   }
   groups.push(primaryGrp);
 
-  const replayCandidates = regretLedger
-    .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
-    .slice(-2);
+  const replayCandidates = fastMode
+    ? []
+    : regretLedger
+        .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
+        .slice(-2);
   let replayCount = 0;
   for (const rep of replayCandidates) {
     const rGrp = await buildRegretContrastGroup({
@@ -664,7 +673,8 @@ async function runRegretDrivenWeightUpdate(opts: {
   let mxrel = 0;
   let zoOk = true;
 
-  for (let step = 1; step <= ZO_STEPS; step++) {
+  for (let step = 1; step <= zoStepsRun; step++) {
+    if (Date.now() - startMs > zoBudgetMs && step > 1) break;
     const seed = 42 * 1337 + tseq * 1009 + step * 97;
     const p1 = await postJson("/rsi", { op: "perturb", eps: +ZO_EPS, seed }, 30000);
     const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
@@ -675,7 +685,7 @@ async function runRegretDrivenWeightUpdate(opts: {
     if (lMinus === null) { zoOk = false; break; }
 
     const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
-    const prog = (step - 1) / Math.max(1, ZO_STEPS);
+    const prog = (step - 1) / Math.max(1, zoStepsRun);
     const curLr = ZO_LR * (0.20 + 0.80 * 0.5 * (1 + Math.cos(Math.PI * prog)));
     const spsaScale = -curLr * gHat;
 
@@ -696,7 +706,7 @@ async function runRegretDrivenWeightUpdate(opts: {
     curLoss = bestL;
 
     emitEvent({
-      ev: "zo_step", gen: tseq - 1, step, steps: ZO_STEPS,
+      ev: "zo_step", gen: tseq - 1, step, steps: zoStepsRun,
       l_plus: lPlus, l_minus: lMinus, g_hat: gHat, lr: curLr,
       l_after: curLoss, mean_rel: mrel, max_rel: mxrel,
     });
@@ -867,6 +877,7 @@ export default function rsiExtension(pi: any) {
           : `Avoid '${target.signature}' in ${target.sourceTool}; follow the exact error/policy guidance on the FIRST try.`,
         verificationEvidence: `Immediate failure interception (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}): ${target.errorOutput.slice(0, 240)}`,
         targetRegret: target,
+        fastHookMode: true,
       });
     } finally {
       trainingInFlight = false;

@@ -53,6 +53,9 @@ const VTIME: usize = 5;
 const TCSANOW: i32 = 0;
 const TIOCGWINSZ: u64 = 0x5413;
 const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGWINCH: i32 = 28;
@@ -143,10 +146,21 @@ fn term_size() -> (usize, usize) {
 fn poll_key(timeout_ms: i32) -> Option<u8> {
     let mut pfd = PollFd { fd: 0, events: POLLIN, revents: 0 };
     let r = unsafe { poll(&mut pfd, 1, timeout_ms) };
-    if r > 0 && (pfd.revents & POLLIN) != 0 {
-        let mut ch = 0u8;
-        if unsafe { read(0, (&mut ch as *mut u8).cast::<core::ffi::c_void>(), 1) } == 1 {
-            return Some(ch);
+    if r > 0 {
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            STOP.store(true, Ordering::SeqCst);
+            return None;
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            let mut ch = 0u8;
+            let n = unsafe { read(0, (&mut ch as *mut u8).cast::<core::ffi::c_void>(), 1) };
+            if n == 0 {
+                STOP.store(true, Ordering::SeqCst);
+                return None;
+            }
+            if n == 1 {
+                return Some(ch);
+            }
         }
     }
     None
