@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# inkling-omp-rsi/bin/omp-rsi-llama
+# Single-model cold-boot launcher:
+#   1) Starts or reuses ONE GPU llama-server (:8200, 2x 125K Q4_0 KV cache instances = 250K total,
+#      --ctx-size 256000 --parallel 2 --no-kv-unified --no-kv-offload --load-mode none, 8 cores)
+#      - Slot 0: OMP live session (dedicated 125K / 128,000-tok persistent Q4_0 KV cache)
+#      - Slot 1: Inter-turn RSI Meta-Reasoning + Live In-VRAM Weight Editing (dedicated 125K KV cache)
+#   2) Starts or reuses the single-model omp-rsi-daemon (synchronized inter-turn barrier,
+#      mistake detector, swap-invariant pairwise judge, live VRAM commits)
+#   3) Auto-opens (or reuses) BOTH pure-C ANSI/termios Alacritty TUI windows
+#   4) Waits for calibration/barrier idle + OMP_STARTUP_DELAY (default 5s) before exec'ing omp
+# Pure bash + jq + C/C++, zero Python, zero NVMe mmap, zero /tmp.
+set -euo pipefail
+
+script="$(readlink -f -- "${BASH_SOURCE[0]}")"
+root="$(cd -- "$(dirname -- "$script")/.." && pwd)"
+server="$root/bin/llama-server"
+base_model="$root/models/Inkblot-2-mini-Q4_0.gguf"
+live_mirror="$root/models/Inkblot-2-mini-Q4_0.rsi-live.gguf"
+model="${INKBLOT_OMP_GGUF:-$live_mirror}"
+port="${INKBLOT_OMP_PORT:-8200}"
+slot_dir="$root/runs/kv-slots"
+live_dir="$root/runs/live"
+export TMPDIR="$root/runs/tmp"
+
+[[ -x "$server" ]] || { echo "omp-rsi-llama: missing llama-server at $server" >&2; exit 1; }
+[[ -f "$base_model" ]] || { echo "omp-rsi-llama: missing immutable baseline model at $base_model" >&2; exit 1; }
+mkdir -p "$root/runs" "$TMPDIR" "$slot_dir" "$live_dir"
+if [[ "$model" == "$live_mirror" && ! -f "$live_mirror" ]]; then
+  echo "[omp-rsi-llama] Initializing writable disk-mirror GGUF from immutable baseline (one-time copy)..." >&2
+  cp -L --reflink=auto "$base_model" "${live_mirror}.tmp"
+  mv "${live_mirror}.tmp" "$live_mirror"
+fi
+[[ -f "$model" ]] || { echo "omp-rsi-llama: missing model at $model" >&2; exit 1; }
+touch "$live_dir/live_events.jsonl" "$live_dir/live_thought.stream"
+
+# 1. Start or reuse the single GPU llama-server (:8200, 2x125K = 250K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
+if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x125K = 250K Q4_0 KV, 8 cores, mmap=0)..." >&2
+  exec 9>"$root/runs/llama-start.lock"
+  flock 9
+  if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+    free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
+    free_mib="${free_mib:-0}"
+    moe_ot=()
+    if [[ -n "${INKBLOT_OMP_OT:-}" ]]; then
+      moe_ot=(--override-tensor "$INKBLOT_OMP_OT")
+    elif (( free_mib < 19000 && free_mib >= 15000 )); then
+      moe_ot=(--override-tensor 'blk\.([0-3]|2[0-3])\.ffn_.*_exps\.=CPU')
+    elif (( free_mib < 15000 )); then
+      moe_ot=(--override-tensor 'blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU')
+    fi
+    setsid nohup "$server" \
+      --model "$model" \
+      --host 127.0.0.1 --port "$port" \
+      --alias inkblot-2-mini-q4 \
+      --n-gpu-layers 999 \
+      "${moe_ot[@]}" \
+      --load-mode none \
+      --ctx-size "${INKBLOT_OMP_CTX:-256000}" \
+      --parallel 2 \
+      --no-kv-unified \
+      --cache-type-k q4_0 --cache-type-v q4_0 \
+      --no-kv-offload \
+      --flash-attn on \
+      --batch-size "${INKBLOT_OMP_BATCH:-512}" \
+      --ubatch-size "${INKBLOT_OMP_UBATCH:-128}" \
+      --threads "${INKBLOT_OMP_THREADS:-8}" \
+      --threads-batch "${INKBLOT_OMP_THREADS:-8}" \
+      --slots --slot-save-path "$slot_dir" \
+      --jinja \
+      >"$root/runs/llama-server.log" 2>&1 </dev/null 9>&- &
+    server_pid=$!
+    for ((i=0; i<180; i++)); do
+      curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1 && break
+      kill -0 "$server_pid" 2>/dev/null || { echo "omp-rsi-llama: llama-server failed; check $root/runs/llama-server.log" >&2; exit 1; }
+      sleep 1
+    done
+  fi
+  flock -u 9
+  exec 9>&-
+fi
+
+# Fail-closed identity & live /rsi check
+curl -fsS --max-time 3 "http://127.0.0.1:${port}/v1/models" | \
+  jq -e '.data[] | select(.id == "inkblot-2-mini-q4")' >/dev/null \
+  || { echo "omp-rsi-llama: port ${port} is not serving inkblot-2-mini-q4" >&2; exit 1; }
+
+curl -fsS --max-time 5 -X POST "http://127.0.0.1:${port}/rsi" \
+  -H "Content-Type: application/json" -d '{"op":"status"}' | \
+  jq -e '.ok == true and .n_slots >= 2' >/dev/null \
+  || { echo "omp-rsi-llama: port ${port} missing /rsi or --parallel 2; restart server" >&2; exit 1; }
+
+# 2. Start or reuse the single-model Slot-1 RSI daemon
+if ! pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1; then
+  echo "[omp-rsi-llama] Starting single-model live-VRAM RSI daemon (Slot 1)..." >&2
+  setsid nohup "$root/bin/omp-rsi-worker.sh" >/dev/null 2>&1 </dev/null &
+  for ((i=0; i<30; i++)); do
+    pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+fi
+
+# 3. Seamlessly open (or reuse) ONE unified pure-Rust Konsole RSI Dashboard (All-in-One 3-in-1 TUI)
+if [[ "${RSI_OPEN_TUI:-1}" != "0" ]]; then
+  uid_num="$(id -u)"
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${uid_num}}"
+  if [[ -z "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR}/wayland-0" ]]; then
+    export WAYLAND_DISPLAY="wayland-0"
+  fi
+  if [[ -z "${DISPLAY:-}" && -S "/tmp/.X11-unix/X0" ]]; then
+    export DISPLAY=":0"
+  fi
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  fi
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v konsole >/dev/null 2>&1; then
+    if ! pgrep -f "$root/bin/rsi-dashboard" >/dev/null 2>&1; then
+      setsid nohup konsole --separate --hide-menubar --hide-toolbars \
+        -p "tabtitle=Inkling Single-Model RSI Mission Control (Pure Rust)" \
+        -e "$root/bin/watch-rsi-dashboard.sh" "$live_dir" \
+        >/dev/null 2>&1 </dev/null &
+    fi
+  fi
+fi
+
+# 4. Wait until vault calibration/barrier is idle + startup settle delay before launching OMP
+skip_delay=0
+for arg in "$@"; do
+  [[ "$arg" == "--version" || "$arg" == "-v" || "$arg" == "--help" || "$arg" == "-h" ]] && skip_delay=1
+done
+if (( skip_delay == 0 )); then
+  delay_s="${OMP_STARTUP_DELAY:-5}"
+  echo "[omp-rsi-llama] Waiting for live VRAM vault calibration & barrier to settle..." >&2
+  for ((i=0; i<120; i++)); do
+    ready=$(curl -fsS --max-time 3 -X POST "http://127.0.0.1:${port}/rsi" \
+      -H "Content-Type: application/json" -d '{"op":"status"}' 2>/dev/null \
+      | jq -r 'if (.ok == true and .slot1_busy == false) then "yes" else "no" end' 2>/dev/null || echo "no")
+    bar=$(curl -fsS --max-time 3 -X POST "http://127.0.0.1:${port}/rsi" \
+      -H "Content-Type: application/json" -d '{"op":"poll_turn","after_seq":0}' 2>/dev/null \
+      | jq -r 'if (.ok == true and .barrier_waiting == false) then "yes" else "no" end' 2>/dev/null || echo "no")
+    if [[ "$ready" == "yes" && "$bar" == "yes" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if (( delay_s > 0 )); then
+    echo "[omp-rsi-llama] Single-model 2x125K (250K total) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
+    sleep "$delay_s"
+  fi
+fi
+
+# Avoid duplicating ~/CLAUDE.md when launched from ~
+if [[ "$(pwd -P)" == "$(cd "$HOME" && pwd -P)" ]] && \
+   [[ "$(readlink -f "$HOME/.omp/agent/APPEND_SYSTEM.md" 2>/dev/null || true)" == "$(readlink -f "$HOME/CLAUDE.md")" ]]; then
+  set -- --no-context-files "$@"
+fi
+
+exec /home/lasimeri/.local/bin/omp --allow-home --model llama-inkblot/inkblot-2-mini-q4 "$@"

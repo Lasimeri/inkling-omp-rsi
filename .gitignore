@@ -1,0 +1,15 @@
+# Ignore model weights, runtime artifacts, and compiled binaries
+models/*.gguf
+models/*.gguf.*
+runs/
+bin/llama-server
+bin/omp-rsi-daemon
+bin/rsi-dashboard
+bin/rsi-tui
+bin/rsi-thought-tui
+bin/rsi-weights-tui
+bin/gguf-apply-delta
+*.rsidelta
+*.log
+*.tmp
+*.long-type-*.txt
