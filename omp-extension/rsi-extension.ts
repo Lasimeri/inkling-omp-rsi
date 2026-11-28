@@ -384,13 +384,13 @@ function recordRegret(opts: {
   if (regretLedger.length > 64) regretLedger.shift();
   appendLedger(entry);
   emitEvent({
-    ev: "turn_start",
-    turn_seq: ++turnCounter,
-    n_kv: 0,
-    n_gen: 0,
-    think_b: entry.mistakeTrace.length,
-    mistake: 1,
-    mistake_reason: `REGRET rho=${rho.toFixed(2)} (x${entry.repeatCount}, ${opts.kind}:${opts.signature})`,
+    ev: "regret_logged",
+    rho,
+    repeat: entry.repeatCount,
+    kind: opts.kind,
+    tool: opts.sourceTool,
+    sig: opts.signature,
+    summary: opts.errorOutput.replace(/\r?\n/g, " ").slice(0, 110),
   });
   return entry;
 }

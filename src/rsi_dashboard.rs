@@ -379,6 +379,16 @@ impl MonitorState {
                 self.push_feed(1, format!("[{:5.0}s] Vault: {} F32 ({:.1} MiB) | {} experts LOCKED ({})",
                     self.elapsed_s, self.edit_tensors, self.edit_mib, self.frozen_experts, self.expert_hash));
             }
+            "regret_logged" => {
+                let rho = json_num(line, "rho").unwrap_or(0.85);
+                let rep = json_num(line, "repeat").unwrap_or(1.0) as i32;
+                let tool = json_str(line, "tool").unwrap_or_else(|| String::from("tool"));
+                let sig = json_str(line, "sig").unwrap_or_else(|| String::from("error"));
+                self.mistakes_seen += 1;
+                self.last_mistake = format!("rho={:.2} x{} ({}:{})", rho, rep, tool, sig);
+                self.push_feed(2, format!("[{:5.0}s] REGRET LOGGED rho={:.2} (x{}) [{}: {}]",
+                    self.elapsed_s, rho, rep, tool, sig));
+            }
             "turn_start" => {
                 let seq = json_num(line, "turn_seq").unwrap_or(0.0) as i32;
                 let n_kv = json_num(line, "n_kv").unwrap_or(0.0) as i32;
