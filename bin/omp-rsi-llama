@@ -255,8 +255,14 @@ if (( need_server_start == 1 )); then
   exec 9>"$root/runs/llama-start.lock"
   flock 9
   if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-    free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
-    free_mib="${free_mib:-0}"
+    # Wait briefly for NVIDIA driver to reclaim VRAM after a fresh server kill/reload
+    free_mib=0
+    for ((w=0; w<10; w++)); do
+      free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
+      free_mib="${free_mib:-0}"
+      (( free_mib >= 18000 )) && break
+      sleep 0.4
+    done
     moe_ot=()
     if [[ "${INKBLOT_OMP_OT:-}" == "none" ]]; then
       moe_ot=()
