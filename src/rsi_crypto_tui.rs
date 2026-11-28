@@ -19,6 +19,7 @@ use std::time::Duration;
 struct TradeRow {
     tick: i64,
     sym: String,
+    start_eq: f64,
     action: String,
     best: String,
     pos: String,
@@ -300,13 +301,14 @@ fn poll_hw() -> HwStats {
     hw
 }
 
-fn load_trades(events_path: &PathBuf) -> Vec<TradeRow> {
+fn load_trades(events_path: &PathBuf) -> (Vec<TradeRow>, i64) {
     let raw = match fs::read_to_string(events_path) {
         Ok(r) => r,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), 0),
     };
     let mut rows: Vec<TradeRow> = Vec::new();
     let mut last_jev = String::from("core");
+    let mut bench_rb: i64 = 0;
     for line in raw.lines() {
         if line.contains("\"ev\":\"jev_ctrl\"") {
             if let Some(sub) = json_str_after(line, "subspace") {
@@ -317,14 +319,18 @@ fn load_trades(events_path: &PathBuf) -> Vec<TradeRow> {
                     other => other.chars().take(6).collect(),
                 };
             }
+        } else if line.contains("\"ev\":\"canary_rollback\"") {
+            bench_rb += 1;
         } else if line.contains("\"ev\":\"paper_trade\"") {
             let tick = json_num_after(line, "tick").unwrap_or(0.0) as i64;
             if tick == 1 {
                 rows.clear();
+                bench_rb = 0;
             }
             let row = TradeRow {
                 tick,
                 sym: json_str_after(line, "sym").unwrap_or_else(|| String::from("BTC")),
+                start_eq: json_num_after(line, "start_eq").unwrap_or(10_000.0),
                 action: json_str_after(line, "action").unwrap_or_else(|| String::from("HOLD")),
                 best: json_str_after(line, "best").unwrap_or_else(|| String::from("HOLD")),
                 pos: json_str_after(line, "pos").unwrap_or_else(|| String::from("CASH")),
@@ -366,7 +372,7 @@ fn load_trades(events_path: &PathBuf) -> Vec<TradeRow> {
             }
         }
     }
-    rows
+    (rows, bench_rb)
 }
 
 fn sparkline(vals: &[f64]) -> String {
@@ -439,8 +445,29 @@ fn push_row(buf: &mut String, color: &str, text: &str, inner_w: usize, plain: bo
     }
 }
 
+fn fmt_px(px: f64) -> String {
+    if px.abs() < 1.0 {
+        format!("{:>8.5}", px)
+    } else if px.abs() < 10.0 {
+        format!("{:>8.4}", px)
+    } else {
+        format!("{:>8.2}", px)
+    }
+}
+
+fn fmt_qty(q: f64) -> String {
+    if q.abs() >= 100.0 {
+        format!("{:+.1}", q)
+    } else if q.abs() >= 1.0 {
+        format!("{:+.2}", q)
+    } else {
+        format!("{:+.4}", q)
+    }
+}
+
 fn render_frame(
     trades: &[TradeRow],
+    bench_rb: i64,
     srv: &ServerState,
     hw: &HwStats,
     width: usize,
@@ -501,7 +528,7 @@ fn render_frame(
 
     // Compute portfolio & learning stats
     let n = trades.len();
-    let start_eq = 10_000.0;
+    let start_eq = trades.first().map(|t| t.start_eq).unwrap_or(10_000.0).max(1.0);
     let cur_eq = trades.last().map(|t| t.equity).unwrap_or(start_eq);
     let ret_bps = (cur_eq - start_eq) / start_eq * 10_000.0;
     let mut peak = start_eq;
@@ -553,7 +580,7 @@ fn render_frame(
     let h2_avg = if h2_n > 0 { h2_rho / h2_n as f64 } else { 0.0 };
     let last_px = trades.last().map(|t| t.price).unwrap_or(0.0);
     let first_px = trades.first().map(|t| t.price).unwrap_or(last_px);
-    let bh_bps = if first_px > 1.0 { (last_px - first_px) / first_px * 10_000.0 } else { 0.0 };
+    let bh_bps = if first_px > 1e-6 { (last_px - first_px) / first_px * 10_000.0 } else { 0.0 };
 
     let last_pos = trades.last().map(|t| t.pos.as_str()).unwrap_or("CASH");
     let last_qty = trades.last().map(|t| t.btc_qty).unwrap_or(0.0);
@@ -567,8 +594,8 @@ fn render_frame(
     let last_wins = trades.last().map(|t| t.wins).unwrap_or(0);
 
     let kpi1 = format!(
-        "EQUITY: ${:.2} ({:+.2}bps) | CASH: ${:.2} | POS: {} {:+.4}BTC (@${:.1})",
-        cur_eq, ret_bps, last_cash, last_pos, last_qty, last_entry
+        "EQUITY: ${:.2}/${:.0} ({:+.2}bps) | CASH: ${:.2} | POS: {} {}{} (@${})",
+        cur_eq, start_eq, ret_bps, last_cash, last_pos, fmt_qty(last_qty), sym, fmt_px(last_entry).trim()
     );
     push_row(
         &mut buf,
@@ -595,9 +622,10 @@ fn render_frame(
     let rho_tail = &rho_series[rho_series.len().saturating_sub(14)..];
     let hit_bar = bar_meter(hit_pct / 100.0, 12);
     let spk_line = format!(
-        "HIT [{}] | EQ: {} | BTC: {} | RHO: {}",
+        "HIT [{}] | EQ: {} | {}: {} | RHO: {}",
         hit_bar,
         sparkline(eq_tail),
+        sym,
         sparkline(px_tail),
         sparkline(rho_tail)
     );
@@ -608,8 +636,8 @@ fn render_frame(
     buf.push_str(reset_c);
 
     // Trade Ledger Header
-    let hdr = "TICK | ORD  | OPT  | POS   | BTC PRICE | MOVE bps | REALIZED | UNREAL  |   EQUITY   | VERD";
-    push_row(&mut buf, "\x1b[1;37m", hdr, inner_w, plain);
+    let hdr = format!("TICK | ORD  | OPT  | POS   | {:<9} | MOVE bps | REALIZED | UNREAL  |   EQUITY   | VERD", format!("{} PRICE", sym));
+    push_row(&mut buf, "\x1b[1;37m", &hdr, inner_w, plain);
     let sep = "-----+------+------+-------+-----------+----------+----------+---------+------------+-----";
     push_row(&mut buf, "\x1b[0;90m", sep, inner_w, plain);
 
@@ -635,12 +663,12 @@ fn render_frame(
                 "MISS"
             };
             let line = format!(
-                "#{:<3} | {:<4} | {:<4} | {:<5} | ${:>8.2} | {:>+8.2} | ${:>+7.2} | ${:>+6.2} | ${:>9.2} | {:<4}",
+                "#{:<3} | {:<4} | {:<4} | {:<5} | ${} | {:>+8.2} | ${:>+7.2} | ${:>+6.2} | ${:>9.2} | {:<4}",
                 tr.tick,
                 tr.action,
                 tr.best,
                 tr.pos,
-                tr.price,
+                fmt_px(tr.price),
                 tr.move_bps,
                 tr.realized,
                 tr.unrealized,
@@ -680,7 +708,7 @@ fn render_frame(
     let rsi1 = format!(
         "LIVE VRAM RSI: Gen={} RB={} | Neurons:{}/{} ({:.1}%) | Weights:{}/{} ({:.2}%)",
         srv.committed_gens,
-        srv.rollback_count,
+        srv.rollback_count.max(bench_rb),
         srv.active_neurons,
         srv.total_neurons,
         npct,
@@ -793,10 +821,10 @@ fn main() {
     let events_path = root.join("runs/live/live_events.jsonl");
 
     if oneshot {
-        let trades = load_trades(&events_path);
+        let (trades, bench_rb) = load_trades(&events_path);
         let srv = poll_server(port);
         let hw = poll_hw();
-        let frame = render_frame(&trades, &srv, &hw, width, 0, plain, false);
+        let frame = render_frame(&trades, bench_rb, &srv, &hw, width, 0, plain, false);
         print!("{}", frame);
         let _ = io::stdout().flush();
         return;
@@ -807,12 +835,12 @@ fn main() {
     let mut srv = poll_server(port);
     let mut hw = poll_hw();
     loop {
-        let trades = load_trades(&events_path);
+        let (trades, bench_rb) = load_trades(&events_path);
         if tick_anim % 4 == 0 {
             srv = poll_server(port);
             hw = poll_hw();
         }
-        let frame = render_frame(&trades, &srv, &hw, width, tick_anim, false, true);
+        let frame = render_frame(&trades, bench_rb, &srv, &hw, width, tick_anim, false, true);
         print!("{}", frame);
         let _ = io::stdout().flush();
         tick_anim = tick_anim.wrapping_add(1);

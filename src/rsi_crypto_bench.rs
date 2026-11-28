@@ -55,6 +55,26 @@ struct Portfolio {
     winning_closes: usize,
 }
 
+fn fmt_px(px: f64) -> String {
+    if px.abs() < 1.0 {
+        format!("{:.5}", px)
+    } else if px.abs() < 10.0 {
+        format!("{:.4}", px)
+    } else {
+        format!("{:.2}", px)
+    }
+}
+
+fn fmt_qty(q: f64) -> String {
+    if q.abs() >= 100.0 {
+        format!("{:+.1}", q)
+    } else if q.abs() >= 1.0 {
+        format!("{:+.2}", q)
+    } else {
+        format!("{:+.4}", q)
+    }
+}
+
 impl Portfolio {
     fn new(start_usd: f64) -> Self {
         Self {
@@ -93,17 +113,17 @@ impl Portfolio {
     }
 
     // Execute real BUY or SELL order at live BID/ASK with fee_bps; returns (did_fill, fill_realized_usd, fill_desc)
-    // Symmetric regime-flipping: BUY covers SHORT & goes 50% LONG; SELL closes LONG & flips 50% SHORT on downtrend!
-    fn execute(&mut self, act: OrderAct, snap: &MarketSnap, fee_bps: f64, bearish_flip: bool) -> (bool, f64, String) {
+    // Scales cleanly from $10 to $10,000,000 portfolios and $0.0001 altcoins to $100,000 BTC!
+    fn execute(&mut self, act: OrderAct, snap: &MarketSnap, fee_bps: f64, bearish_flip: bool, sym: &str) -> (bool, f64, String) {
         let fee_rate = fee_bps / 10_000.0;
-        let eq = self.equity(snap.btc_last).max(100.0);
-        let clip_usd = eq * 0.50; // 50% active clip per trade
+        let eq = self.equity(snap.btc_last).max(1.0);
+        let clip_usd = eq * 0.50;
+        let min_clip = (eq * 0.05).max(2.0);
         match act {
             OrderAct::Hold => (false, 0.0, String::from("HOLD")),
             OrderAct::Buy => {
-                let px = snap.btc_ask.max(snap.btc_last);
+                let px = snap.btc_ask.max(snap.btc_last).max(1e-6);
                 if self.btc_qty < -1e-8 {
-                    // Cover entire SHORT position + realize PnL, then flip LONG 50%
                     let cover_qty = -self.btc_qty;
                     let cover_notional = cover_qty * px;
                     let cover_fee = cover_notional * fee_rate;
@@ -117,10 +137,9 @@ impl Portfolio {
                     if trade_pnl > 0.0 {
                         self.winning_closes += 1;
                     }
-                    // Open 50% LONG clip
-                    let new_eq = self.equity(snap.btc_last).max(100.0);
+                    let new_eq = self.equity(snap.btc_last).max(1.0);
                     let buy_usd = (new_eq * 0.50).min(self.cash_usd * 0.95);
-                    if buy_usd > 50.0 {
+                    if buy_usd > min_clip {
                         let buy_fee = buy_usd * fee_rate;
                         let qty = (buy_usd - buy_fee) / px;
                         self.cash_usd -= buy_usd;
@@ -129,13 +148,12 @@ impl Portfolio {
                         self.fees_usd += buy_fee;
                     }
                     self.buys += 1;
-                    (true, trade_pnl, format!("COVER+BUY@{:.2}", px))
+                    (true, trade_pnl, format!("COVER+BUY@{}", fmt_px(px)))
                 } else {
-                    // Buy 50% clip if cash available (up to 95% deployed)
                     let cur_val = self.btc_qty * px;
                     let max_val = eq * 0.95;
                     let buy_usd = clip_usd.min((max_val - cur_val).max(0.0)).min(self.cash_usd * 0.98);
-                    if buy_usd < 50.0 {
+                    if buy_usd < min_clip {
                         return (false, 0.0, String::from("MAX_LONG"));
                     }
                     let fee = buy_usd * fee_rate;
@@ -146,13 +164,12 @@ impl Portfolio {
                     self.avg_entry = (prev_cost + qty * px) / self.btc_qty.max(1e-12);
                     self.fees_usd += fee;
                     self.buys += 1;
-                    (true, -fee, format!("BUY {:.4}BTC@{:.2}", qty, px))
+                    (true, -fee, format!("BUY {}{}@{}", fmt_qty(qty), sym, fmt_px(px)))
                 }
             }
             OrderAct::Sell => {
-                let px = snap.btc_bid.min(snap.btc_last).max(1.0);
+                let px = snap.btc_bid.min(snap.btc_last).max(1e-6);
                 if self.btc_qty > 1e-8 {
-                    // Sell ALL held LONG BTC back to USD cash and realize exact PnL!
                     let sell_qty = self.btc_qty;
                     let proceeds = sell_qty * px;
                     let fee = proceeds * fee_rate;
@@ -167,11 +184,10 @@ impl Portfolio {
                     if trade_pnl > 0.0 {
                         self.winning_closes += 1;
                     }
-                    // Symmetric regime flip: if selling into a downtrend, also open 50% SHORT!
                     if bearish_flip {
-                        let new_eq = self.equity(snap.btc_last).max(100.0);
+                        let new_eq = self.equity(snap.btc_last).max(1.0);
                         let short_usd = new_eq * 0.50;
-                        if short_usd > 50.0 {
+                        if short_usd > min_clip {
                             let sfee = short_usd * fee_rate;
                             let sqty = short_usd / px;
                             self.cash_usd += short_usd - sfee;
@@ -179,16 +195,15 @@ impl Portfolio {
                             self.avg_entry = px;
                             self.fees_usd += sfee;
                         }
-                        (true, trade_pnl, format!("SELL+SHORT@{:.2}", px))
+                        (true, trade_pnl, format!("SELL+SHORT@{}", fmt_px(px)))
                     } else {
-                        (true, trade_pnl, format!("SELL {:.4}BTC@{:.2}", sell_qty, px))
+                        (true, trade_pnl, format!("SELL {}{}@{}", fmt_qty(sell_qty), sym, fmt_px(px)))
                     }
                 } else {
-                    // Open or add SHORT up to 95% of equity
                     let cur_short_val = (-self.btc_qty) * px;
                     let max_short = eq * 0.95;
                     let short_usd = clip_usd.min((max_short - cur_short_val).max(0.0));
-                    if short_usd < 50.0 {
+                    if short_usd < min_clip {
                         return (false, 0.0, String::from("MAX_SHORT"));
                     }
                     let fee = short_usd * fee_rate;
@@ -199,7 +214,7 @@ impl Portfolio {
                     self.avg_entry = (prev_val + qty * px) / (-self.btc_qty).max(1e-12);
                     self.fees_usd += fee;
                     self.sells += 1;
-                    (true, -fee, format!("SHORT {:.4}BTC@{:.2}", qty, px))
+                    (true, -fee, format!("SHORT {}{}@{}", fmt_qty(qty), sym, fmt_px(px)))
                 }
             }
         }
@@ -376,42 +391,50 @@ fn extract_first_array_num(block: &str, key: &str) -> Option<f64> {
     rest2[..q2].parse::<f64>().ok()
 }
 
-fn fetch_live_market() -> Option<MarketSnap> {
-    if let Some(raw) = curl_get("https://api.kraken.com/0/public/Ticker?pair=XBTUSD,ETHUSD,SOLUSD", "6") {
-        if let Some(btc_pos) = raw.find("\"XXBTZUSD\"") {
-            let btc_blk = &raw[btc_pos..];
-            let btc_last = extract_first_array_num(btc_blk, "c").unwrap_or(0.0);
-            let btc_bid = extract_first_array_num(btc_blk, "b").unwrap_or(btc_last);
-            let btc_ask = extract_first_array_num(btc_blk, "a").unwrap_or(btc_last);
-            let eth_last = raw
+fn fetch_live_market(sym: &str) -> Option<MarketSnap> {
+    let (k_pair, k_key, cb_prod) = match sym {
+        "ALGO" => ("ALGOUSD,XBTUSD,ETHUSD", "\"ALGOUSD\"", "ALGO-USD"),
+        "ETH" => ("ETHUSD,XBTUSD,SOLUSD", "\"XETHZUSD\"", "ETH-USD"),
+        "SOL" => ("SOLUSD,XBTUSD,ETHUSD", "\"SOLUSD\"", "SOL-USD"),
+        _ => ("XBTUSD,ETHUSD,SOLUSD", "\"XXBTZUSD\"", "BTC-USD"),
+    };
+    let k_url = format!("https://api.kraken.com/0/public/Ticker?pair={}", k_pair);
+    if let Some(raw) = curl_get(&k_url, "6") {
+        if let Some(pos) = raw.find(k_key) {
+            let blk = &raw[pos..];
+            let last = extract_first_array_num(blk, "c").unwrap_or(0.0);
+            let bid = extract_first_array_num(blk, "b").unwrap_or(last);
+            let ask = extract_first_array_num(blk, "a").unwrap_or(last);
+            let ref1 = raw
+                .find("\"XXBTZUSD\"")
+                .and_then(|p| extract_first_array_num(&raw[p..], "c"))
+                .unwrap_or(0.0);
+            let ref2 = raw
                 .find("\"XETHZUSD\"")
                 .and_then(|p| extract_first_array_num(&raw[p..], "c"))
                 .unwrap_or(0.0);
-            let sol_last = raw
-                .find("\"SOLUSD\"")
-                .and_then(|p| extract_first_array_num(&raw[p..], "c"))
-                .unwrap_or(0.0);
-            if btc_last > 100.0 {
+            if last > 1e-6 {
                 return Some(MarketSnap {
-                    btc_last,
-                    btc_bid,
-                    btc_ask,
-                    eth_last,
-                    sol_last,
+                    btc_last: last,
+                    btc_bid: bid,
+                    btc_ask: ask,
+                    eth_last: ref1,
+                    sol_last: ref2,
                     source: String::from("kraken"),
                 });
             }
         }
     }
-    if let Some(raw) = curl_get("https://api.exchange.coinbase.com/products/BTC-USD/ticker", "6") {
-        let btc_last = json_num_after(&raw, "price").unwrap_or(0.0);
-        let btc_bid = json_num_after(&raw, "bid").unwrap_or(btc_last);
-        let btc_ask = json_num_after(&raw, "ask").unwrap_or(btc_last);
-        if btc_last > 100.0 {
+    let cb_url = format!("https://api.exchange.coinbase.com/products/{}/ticker", cb_prod);
+    if let Some(raw) = curl_get(&cb_url, "6") {
+        let last = json_num_after(&raw, "price").unwrap_or(0.0);
+        let bid = json_num_after(&raw, "bid").unwrap_or(last);
+        let ask = json_num_after(&raw, "ask").unwrap_or(last);
+        if last > 1e-6 {
             return Some(MarketSnap {
-                btc_last,
-                btc_bid,
-                btc_ask,
+                btc_last: last,
+                btc_bid: bid,
+                btc_ask: ask,
                 eth_last: 0.0,
                 sol_last: 0.0,
                 source: String::from("coinbase"),
@@ -628,6 +651,8 @@ impl Drop for RsiLockGuard {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    let mut sym = String::from("BTC");
+    let mut start_usd: f64 = 10_000.0;
     let mut n_ticks: usize = 100;
     let mut forever = false;
     let mut horizon_ms: u64 = 2000;
@@ -638,6 +663,14 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--symbol" | "--ticker" if i + 1 < args.len() => {
+                sym = args[i + 1].to_uppercase();
+                i += 2;
+            }
+            "--start-usd" | "--cash" if i + 1 < args.len() => {
+                start_usd = args[i + 1].parse::<f64>().unwrap_or(10_000.0).max(10.0);
+                i += 2;
+            }
             "--forever" | "--continuous" => {
                 forever = true;
                 i += 1;
@@ -675,7 +708,7 @@ fn main() {
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: rsi-crypto-bench [--forever | --ticks N (0=forever)] [--horizon-ms 2000] [--horizon SEC] [--port 8200] [--fee-bps 0.2] [--persist-gguf]");
+                println!("Usage: rsi-crypto-bench [--symbol ALGO|BTC|ETH|SOL] [--start-usd 250] [--forever | --ticks N] [--horizon-ms 2000] [--port 8200] [--fee-bps 0.2] [--persist-gguf]");
                 return;
             }
             _ => i += 1,
@@ -691,10 +724,10 @@ fn main() {
 
     let ticks_lbl = if forever { String::from("FOREVER") } else { n_ticks.to_string() };
     println!("==========================================================================");
-    println!("  INKBLOT HFT ACTIVE BUY/SELL CRYPTO RSI BENCHMARK (ZERO REAL MONEY)");
+    println!("  INKBLOT HFT ACTIVE BUY/SELL {}-USD RSI BENCHMARK (ZERO REAL MONEY)", sym);
     println!(
-        "  Server: {} | Ticks: {} | Horizon: {}ms | Fee: {:.1} bps/fill | Start: $10,000.00",
-        base_url, ticks_lbl, horizon_ms, fee_bps
+        "  Server: {} | Ticks: {} | Horizon: {}ms | Fee: {:.1} bps/fill | Start: ${:.2}",
+        base_url, ticks_lbl, horizon_ms, fee_bps, start_usd
     );
     println!("==========================================================================");
 
@@ -714,7 +747,7 @@ fn main() {
     print!("[WARMUP] Sampling 3 live real-time ticks");
     let _ = std::io::stdout().flush();
     for w in 0..3 {
-        if let Some(m) = fetch_live_market() {
+        if let Some(m) = fetch_live_market(&sym) {
             history.push(m);
             print!(".");
             let _ = std::io::stdout().flush();
@@ -725,7 +758,7 @@ fn main() {
     }
     println!();
     if history.is_empty() {
-        eprintln!("ERROR: Could not reach Kraken or Coinbase public ticker API.");
+        eprintln!("ERROR: Could not reach Kraken or Coinbase public ticker API for {}-USD.", sym);
         std::process::exit(1);
     }
 
@@ -734,8 +767,8 @@ fn main() {
     let mut jev_inflight = false;
     let mut last_jev_sub = String::from("router_loop");
 
-    let mut portf = Portfolio::new(10_000.0);
-    let mut peak_equity: f64 = 10_000.0;
+    let mut portf = Portfolio::new(start_usd);
+    let mut peak_equity: f64 = start_usd;
     let mut max_dd_pct: f64 = 0.0;
     let mut hits: usize = 0;
     let mut commits: usize = 0;
@@ -755,7 +788,7 @@ fn main() {
     let mut lr_mult: f64 = 1.0;
     let mut cooldown_ticks: usize = 0;
     let mut last_commit_tick: usize = 0;
-    let mut last_commit_eq: f64 = 10_000.0;
+    let mut last_commit_eq: f64 = start_usd;
     let mut post_commit_misses: usize = 0;
     let mut rollbacks: usize = 0;
 
@@ -765,7 +798,6 @@ fn main() {
         if !forever && tick > n_ticks {
             break;
         }
-        // Keep history bounded in forever mode so RAM stays tiny even after 100,000 ticks!
         if history.len() > 256 {
             let drain_n = history.len() - 128;
             history.drain(0..drain_n);
@@ -774,7 +806,7 @@ fn main() {
             let drain_n = recent_log.len() - 32;
             recent_log.drain(0..drain_n);
         }
-        let cur = match fetch_live_market() {
+        let cur = match fetch_live_market(&sym) {
             Some(m) => m,
             None => {
                 eprintln!("[TICK {}] Ticker fetch failed, retrying...", tick);
@@ -786,17 +818,17 @@ fn main() {
         let prev3 = history.get(history.len().saturating_sub(3)).cloned().unwrap_or_else(|| prev1.clone());
         let prev5 = history.get(history.len().saturating_sub(5)).cloned().unwrap_or_else(|| prev3.clone());
         let prev10 = history.get(history.len().saturating_sub(10)).cloned().unwrap_or_else(|| prev5.clone());
-        let r1_bps = (cur.btc_last - prev1.btc_last) / prev1.btc_last.max(1.0) * 10_000.0;
-        let r3_bps = (cur.btc_last - prev3.btc_last) / prev3.btc_last.max(1.0) * 10_000.0;
-        let r5_bps = (cur.btc_last - prev5.btc_last) / prev5.btc_last.max(1.0) * 10_000.0;
-        let r10_bps = (cur.btc_last - prev10.btc_last) / prev10.btc_last.max(1.0) * 10_000.0;
-        let eth_r1 = if prev1.eth_last > 1.0 && cur.eth_last > 1.0 {
+        let r1_bps = (cur.btc_last - prev1.btc_last) / prev1.btc_last.max(1e-6) * 10_000.0;
+        let r3_bps = (cur.btc_last - prev3.btc_last) / prev3.btc_last.max(1e-6) * 10_000.0;
+        let r5_bps = (cur.btc_last - prev5.btc_last) / prev5.btc_last.max(1e-6) * 10_000.0;
+        let r10_bps = (cur.btc_last - prev10.btc_last) / prev10.btc_last.max(1e-6) * 10_000.0;
+        let eth_r1 = if prev1.eth_last > 1e-6 && cur.eth_last > 1e-6 {
             (cur.eth_last - prev1.eth_last) / prev1.eth_last * 10_000.0
         } else { 0.0 };
-        let sol_r1 = if prev1.sol_last > 1.0 && cur.sol_last > 1.0 {
+        let sol_r1 = if prev1.sol_last > 1e-6 && cur.sol_last > 1e-6 {
             (cur.sol_last - prev1.sol_last) / prev1.sol_last * 10_000.0
         } else { 0.0 };
-        let spread_bps = (cur.btc_ask - cur.btc_bid).max(0.0) / cur.btc_last.max(1.0) * 10_000.0;
+        let spread_bps = (cur.btc_ask - cur.btc_bid).max(0.0) / cur.btc_last.max(1e-6) * 10_000.0;
         history.push(cur.clone());
 
         let pre_eq = portf.equity(cur.btc_last);
@@ -829,10 +861,10 @@ fn main() {
         };
 
         let tape_summary = format!(
-            "Tick {}/{} ({}) | TREND={} | BTC=${:.2} sprd={:.2}bps | Ret 1t={:+.2} 3t={:+.2} 5t={:+.2} 10t={:+.2}bps | ETH={:+.2} SOL={:+.2} | Pos={} ({:+.4}BTC @${:.1}) | Unr=${:+.2} ({:+.2}bps) | Real=${:+.2} | Eq=${:.2} | Fills B:{} S:{} | {}",
-            tick, ticks_lbl, cur.source, trend_lbl, cur.btc_last, spread_bps,
+            "Tick {}/{} ({}) | TREND={} | {}=${} sprd={:.2}bps | Ret 1t={:+.2} 3t={:+.2} 5t={:+.2} 10t={:+.2}bps | RefBTC={:+.2} RefETH={:+.2} | Pos={} ({}{} @${}) | Unr=${:+.2} ({:+.2}bps) | Real=${:+.2} | Eq=${:.2} | Fills B:{} S:{} | {}",
+            tick, ticks_lbl, cur.source, trend_lbl, sym, fmt_px(cur.btc_last), spread_bps,
             r1_bps, r3_bps, r5_bps, r10_bps, eth_r1, sol_r1,
-            portf.pos_label(), portf.btc_qty, portf.avg_entry,
+            portf.pos_label(), fmt_qty(portf.btc_qty), sym, fmt_px(portf.avg_entry),
             pre_unreal, pre_unreal_bps, portf.realized_usd, pre_eq, portf.buys, portf.sells, risk_alert
         );
         let past_ctx = if recent_log.is_empty() {
@@ -843,8 +875,8 @@ fn main() {
 
         // Prefill right up to `ORDER: ` so Token #1 is literally BUY / SELL / HOLD (0 thinking truncation + direct logit RSI!)
         let prompt = format!(
-            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT SYMMETRIC LONG/SHORT CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nRULES (fee={:.1}bps/fill, HOLD=0 fee):\n1. UPTREND or SHORT bleeding -> BUY (enter/add LONG or cover SHORT & flip LONG).\n2. DOWNTREND or LONG bleeding -> SELL (exit LONG & flip SHORT to profit on drops!).\n3. Profit-take when Unr > +2.0bps and momentum stalls.\n4. HOLD only when position matches TREND and is profitable.\nReply strictly with BUY, SELL, or HOLD followed by a 1-line THESIS.<|end_message|><|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>ORDER: ",
-            tape_summary, past_ctx, fee_bps
+            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT SYMMETRIC LONG/SHORT {}-USD BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY, START=${:.2}).\n{}\nRecent Trades:\n{}\n\nRULES (fee={:.1}bps/fill, HOLD=0 fee):\n1. UPTREND or SHORT bleeding -> BUY (enter/add LONG or cover SHORT & flip LONG).\n2. DOWNTREND or LONG bleeding -> SELL (exit LONG & flip SHORT to profit on drops!).\n3. Profit-take when Unr > +2.0bps and momentum stalls.\n4. HOLD only when position matches TREND and is profitable.\nReply strictly with BUY, SELL, or HOLD followed by a 1-line THESIS.<|end_message|><|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>ORDER: ",
+            sym, start_usd, tape_summary, past_ctx, fee_bps
         );
         let comp_body = format!(
             "{{\"prompt\":\"{}\",\"id_slot\":0,\"n_predict\":24,\"temperature\":0.30,\"top_p\":0.92,\"seed\":{},\"cache_prompt\":false,\"stop\":[\"<|content_model_end_sampling|>\",\"<|message_user|>\",\"<|end_message|>\",\"<|endoftext|>\"]}}",
@@ -889,7 +921,7 @@ fn main() {
 
         // 1. Execute actual paper BUY/SELL/HOLD fill at live BID/ASK right now!
         let bearish_flip = trend_lbl == "DOWNTREND" || r5_bps < -0.4;
-        let (did_fill, _fill_pnl, fill_desc) = portf.execute(order, &cur, fee_bps, bearish_flip);
+        let (did_fill, _fill_pnl, fill_desc) = portf.execute(order, &cur, fee_bps, bearish_flip, &sym);
         if portf.btc_qty.abs() < 1e-8 {
             idle_cash_streak += 1;
         } else {
@@ -898,8 +930,8 @@ fn main() {
 
         // 2. Wait real-time sub-second/short horizon & mark-to-market on ACTUAL LIVE EXCHANGE TICKER
         thread::sleep(Duration::from_millis(horizon_ms));
-        let next = fetch_live_market().unwrap_or_else(|| cur.clone());
-        let move_bps = (next.btc_last - cur.btc_last) / cur.btc_last.max(1.0) * 10_000.0;
+        let next = fetch_live_market(&sym).unwrap_or_else(|| cur.clone());
+        let move_bps = (next.btc_last - cur.btc_last) / cur.btc_last.max(1e-6) * 10_000.0;
         let post_eq = portf.equity(next.btc_last);
         let post_unreal = portf.unrealized_usd(next.btc_last);
         let step_pnl_bps = (post_eq - pre_eq) / pre_eq.max(1.0) * 10_000.0;
@@ -979,9 +1011,9 @@ fn main() {
         }
 
         let summary_line = format!(
-            "T{}: {} ({}) -> opt:{} | Pos:{} ({:+.4}BTC) | BTC ${:.2}->${:.2} ({:+.2}bps) | Step {:+.2}bps | Real ${:+.2} Unr ${:+.2} | Eq ${:.2} | rho {:.2}bps",
+            "T{}: {} ({}) -> opt:{} | Pos:{} ({}{}) | {} ${}->${} ({:+.2}bps) | Step {:+.2}bps | Real ${:+.2} Unr ${:+.2} | Eq ${:.2} | rho {:.2}bps",
             tick, order.as_str(), fill_desc, best_ord.as_str(),
-            portf.pos_label(), portf.btc_qty, cur.btc_last, next.btc_last,
+            portf.pos_label(), fmt_qty(portf.btc_qty), sym, sym, fmt_px(cur.btc_last), fmt_px(next.btc_last),
             move_bps, step_pnl_bps, portf.realized_usd, post_unreal, post_eq, rho_bps
         );
         recent_log.push(summary_line.clone());
@@ -989,8 +1021,10 @@ fn main() {
         append_event(
             &events_path,
             &format!(
-                "{{\"ev\":\"paper_trade\",\"tick\":{},\"sym\":\"BTC\",\"action\":\"{}\",\"best\":\"{}\",\"pos\":\"{}\",\"btc_qty\":{:.6},\"cash\":{:.2},\"avg_entry\":{:.2},\"realized\":{:.2},\"unrealized\":{:.2},\"buys\":{},\"sells\":{},\"closed\":{},\"wins\":{},\"fill\":{},\"price\":{:.2},\"move_bps\":{:.3},\"pnl_bps\":{:.3},\"rho_bps\":{:.3},\"equity\":{:.2},\"t\":{:.3}}}",
+                "{{\"ev\":\"paper_trade\",\"tick\":{},\"sym\":\"{}\",\"start_eq\":{:.2},\"action\":\"{}\",\"best\":\"{}\",\"pos\":\"{}\",\"btc_qty\":{:.6},\"cash\":{:.2},\"avg_entry\":{:.6},\"realized\":{:.2},\"unrealized\":{:.2},\"buys\":{},\"sells\":{},\"closed\":{},\"wins\":{},\"fill\":{},\"price\":{:.6},\"move_bps\":{:.3},\"pnl_bps\":{:.3},\"rho_bps\":{:.3},\"equity\":{:.2},\"t\":{:.3}}}",
                 tick,
+                sym,
+                start_usd,
                 order.as_str(),
                 best_ord.as_str(),
                 portf.pos_label(),
@@ -1026,8 +1060,8 @@ fn main() {
         };
         // Direct 1st-token contrastive targets aligned with `ORDER: ` prefill -> 10x sharper NS-EGGROLL logit gradient!
         let win_body = format!(
-            "{}\nTHESIS: {} on BTC {:+.2}bps (5t {:+.2}bps, {}) captures {:+.2}bps.<|end_message|>",
-            best_ord.as_str(), best_ord.as_str(), move_bps, r5_bps, trend_lbl, best_bps
+            "{}\nTHESIS: {} on {} {:+.2}bps (5t {:+.2}bps, {}) captures {:+.2}bps.<|end_message|>",
+            best_ord.as_str(), best_ord.as_str(), sym, move_bps, r5_bps, trend_lbl, best_bps
         );
         let lose_body = format!(
             "{}\nTHESIS: Wrong-way passive or counter-trend order.<|end_message|>",
@@ -1327,11 +1361,12 @@ fn main() {
     let h2_rho = if second_half_n > 0 { second_half_rho / second_half_n as f64 } else { 0.0 };
 
     println!("==========================================================================");
-    println!("  ACTIVE BUY/SELL CRYPTO RSI BENCHMARK SUMMARY");
+    println!("  ACTIVE BUY/SELL {}-USD RSI BENCHMARK SUMMARY", sym);
     println!(
-        "  Equity: $10,000.00 -> ${:.2} ({:+.2} bps) | Realized: ${:+.2} | Fees: ${:.2} | MaxDD: {:.3}%",
+        "  Equity: ${:.2} -> ${:.2} ({:+.2} bps) | Realized: ${:+.2} | Fees: ${:.2} | MaxDD: {:.3}%",
+        start_usd,
         final_eq,
-        (final_eq - 10_000.0) / 10_000.0 * 10_000.0,
+        (final_eq - start_usd) / start_usd.max(1.0) * 10_000.0,
         portf.realized_usd,
         portf.fees_usd,
         max_dd_pct
