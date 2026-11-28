@@ -91,14 +91,18 @@ curl -fsS --max-time 5 -X POST "http://127.0.0.1:${port}/rsi" \
   jq -e '.ok == true and .n_slots >= 2' >/dev/null \
   || { echo "omp-rsi-llama: port ${port} missing /rsi or --parallel 2; restart server" >&2; exit 1; }
 
-# 2. Start or reuse the single-model Slot-1 RSI daemon
-if ! pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1; then
-  echo "[omp-rsi-llama] Starting single-model live-VRAM RSI daemon (Slot 1)..." >&2
-  setsid nohup "$root/bin/omp-rsi-worker.sh" >/dev/null 2>&1 </dev/null &
-  for ((i=0; i<30; i++)); do
-    pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1 && break
-    sleep 0.5
-  done
+# 2. Native In-OMP RSI Extension (replaces blind detached daemon by default!)
+#    Set RSI_DETACHED_DAEMON=1 only if you explicitly want the legacy detached C++ daemon.
+rsi_ext="$root/omp-extension/rsi-extension.ts"
+if [[ "${RSI_DETACHED_DAEMON:-0}" == "1" ]]; then
+  if ! pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1; then
+    echo "[omp-rsi-llama] Starting legacy detached Slot-1 RSI daemon..." >&2
+    setsid nohup "$root/bin/omp-rsi-worker.sh" >/dev/null 2>&1 </dev/null &
+    for ((i=0; i<30; i++)); do
+      pgrep -f "$root/bin/omp-rsi-daemon" >/dev/null 2>&1 && break
+      sleep 0.5
+    done
+  fi
 fi
 
 # 3. Seamlessly open (or reuse) ONE unified pure-Rust Konsole RSI Dashboard (All-in-One 3-in-1 TUI)
@@ -156,4 +160,9 @@ if [[ "$(pwd -P)" == "$(cd "$HOME" && pwd -P)" ]] && \
   set -- --no-context-files "$@"
 fi
 
-exec /home/lasimeri/.local/bin/omp --allow-home --model llama-inkblot/inkblot-2-mini-q4 "$@"
+ext_args=()
+if [[ "${RSI_DETACHED_DAEMON:-0}" != "1" && -f "$rsi_ext" ]]; then
+  ext_args=(-e "$rsi_ext")
+fi
+
+exec /home/lasimeri/.local/bin/omp --allow-home --model llama-inkblot/inkblot-2-mini-q4 "${ext_args[@]}" "$@"

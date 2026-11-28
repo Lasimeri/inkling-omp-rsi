@@ -8,11 +8,9 @@ whose live weights are actively edited in VRAM between every OMP turn.
 ## Directory Layout
 
 - `bin/omp-rsi-llama`: single-command cold-boot launcher (symlinked at `~/.local/bin/omp-rsi-llama` and `~/.local/bin/rsi-launch`).
-- `bin/omp-rsi-worker.sh`, `bin/omp-rsi-daemon`: synchronized inter-turn Slot-1 Meta-Reasoning & live VRAM weight-editing daemon (`--scope all`: FP32 loop memory gates + MoE routers + residual queries + short convolutions; `48` quantized MoE experts strictly frozen).
-- `bin/rsi-tui`, `bin/rsi-thought-tui`, `bin/rsi-weights-tui`, `bin/watch-rsi-*.sh`: all THREE TUIs written from scratch in pure Rust (`rustc -O --edition=2024 -D warnings`, zero `ratatui`, zero external crates, zero Python):
-  1. **Control Monitor (`rsi-tui`)**: live `:8200` health, RTX 3090 Ti VRAM/load/W/C + RAM, `2x125K` KV state, inter-turn barrier & mistake counters, ZO loss sparkline, color-coded event feed.
-  2. **Live Meta-Reasoning (`rsi-thought-tui`)**: `128 KiB` live SSE stream split into `RSI INTERNAL REASONING` and `FINAL META-SYNTHESIS OUTPUT` (up to `4,096` tok on Slot 1 GPU), `[k/j]` scrollback.
-  3. **Live VRAM Weight-Diff & 24-Layer Map (`rsi-weights-tui`)**: live 24-layer architecture heatmap (`L00-L05` Prelude | `L06-L17` Looped Core x3 | `L18-L23` Postlude), subsystem delta breakdown (`Loop`, `Router`, `Res`, `Conv`, `48 MoE Experts 0.00%`), scrollable/filterable/sortable per-tensor diff table (`CUM dW%`, `TRI dW%`, `MAX|dW|`, heatbar).
+- `omp-extension/rsi-extension.ts`: native in-OMP v19.2.1 RSI extension loaded directly via `-e` (replaces blind detached text-only stage): captures real tool execution outcomes (`tool_result`, `turn_end`, `agent_end`), registers first-class `rsi_learn_and_commit` and `rsi_weights_status` tools + `/rsi` command, runs 5-step RMS-scaled antithetic ZO-Regret-GSPO + RePO + RMFT on `:8200/rsi` (Slot 1, `300` FP32 tensors = `137.61 MiB`, `48` MoE experts frozen `0%` drift), commits live in VRAM, and mirrors to NVMe **asynchronously** via a serialized `nice -n 19 ionice -c 3` queue (`bin/gguf-apply-delta --in-place`).
+- `bin/rsi-dashboard`, `bin/watch-rsi-dashboard.sh`: unified aspect-ratio-dynamic pure-Rust `konsole` Mission Control Dashboard (`rustc -O --edition=2024 -D warnings`, zero `ratatui`, zero external crates) combining Control Monitor + Live Meta-Reasoning + Live 24-Layer VRAM Weight-Diff Map (`[0]` All-in-One, `[1]` Monitor, `[2]` Reasoning, `[3]` Weights).
+- `bin/omp-rsi-worker.sh`, `bin/omp-rsi-daemon`: optional legacy detached daemon (`RSI_DETACHED_DAEMON=1`).
 - `bin/gguf-apply-delta`: offline `RSIDLT01` -> GGUF materializer.
 - `bin/llama-server`: symlink to custom `/rsi`-enabled CUDA `llama-server`.
 - `models/Inkblot-2-mini-Q4_0.gguf`: symlink to immutable Q4_0 checkpoint.
