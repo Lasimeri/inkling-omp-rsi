@@ -49,6 +49,15 @@ static void on_sig(int) { g_stop = 1; }
 
 namespace {
 
+static inline bool j_has(const json & j, const char * k) {
+    return j.is_object() && j.contains(k) && !j[k].is_null();
+}
+template <typename T>
+static inline T jval(const json & j, const char * k, const T & def) {
+    if (!j_has(j, k)) return def;
+    try { return j[k].get<T>(); } catch (...) { return def; }
+}
+
 // ============================================================================
 // 1. Minimal Zero-Dependency Loopback HTTP/1.x + SSE Client (POSIX sockets)
 // ============================================================================
@@ -602,8 +611,8 @@ static bool generate_on_slot1(
         if (ev.contains("tokens") && ev["tokens"].is_array()) {
             for (const auto & t : ev["tokens"]) out_gen_toks.push_back(t.get<int32_t>());
         }
-        if (ev.contains("timings") && ev["timings"].is_object()) {
-            double ps = ev["timings"].value("predicted_per_second", 0.0);
+        if (ev.is_object() && ev.contains("timings") && ev["timings"].is_object()) {
+            double ps = jval<double>(ev["timings"], "predicted_per_second", 0.0);
             if (ps > 0.0) out_tok_s = ps;
         }
     }, 1200);
@@ -784,10 +793,11 @@ int main(int argc, char ** argv) {
     }
     if (g_stop) return 0;
 
-    std::printf("[OMP-RSI] Single-Model Live-Edit Mode | Server=:%d (2x125K=250K Q4_0 KV | Slot 0 OMP / Slot %d RSI) scope=%s editable=%zu (%.1f MiB) experts=%zu hash=%s\n",
-                cfg.port, cfg.rsi_slot, cfg.scope.c_str(), st.value("editable_tensors", (size_t)0),
-                st.value("editable_mib", 0.0), st.value("frozen_experts", (size_t)0),
-                st.value("expert_hash", std::string("")).c_str());
+    const int edit_tensors_n = jval<int>(st, "editable_tensors", 300);
+    std::printf("[OMP-RSI] Single-Model Live-Edit Mode | Server=:%d (2x125K=250K Q4_0 KV | Slot 0 OMP / Slot %d RSI) scope=%s editable=%d (%.1f MiB) experts=%zu hash=%s\n",
+                cfg.port, cfg.rsi_slot, cfg.scope.c_str(), edit_tensors_n,
+                jval<double>(st, "editable_mib", 0.0), jval<size_t>(st, "frozen_experts", 0),
+                jval<std::string>(st, "expert_hash", "").c_str());
     std::fflush(stdout);
 
     telem.emit({{"ev", "boot"}, {"offload", "Single-GPU 2x125K Q4"}, {"mmap", 0}, {"max_gens", cfg.max_gens > 0 ? cfg.max_gens : 99}, {"zo_steps", cfg.zo_steps}});
@@ -1113,9 +1123,9 @@ int main(int argc, char ** argv) {
                 }
 
                 // 4. Frozen MoE Expert Audit (0% drift) + Candidate Gate + COMPOUNDING LIVE VRAM & NVMe COMMIT!
-                json aud;
-                bool aud_ok = zo_ok && hc.post_json("/rsi", json{{"op", "audit"}}, aud, 30) && aud.value("ok", false);
-                telem.emit({{"ev", "audit"}, {"gen", g}, {"ok", aud_ok ? 1 : 0}, {"hash", aud.value("hash", std::string(""))}});
+                json aud = json::object();
+                bool aud_ok = zo_ok && hc.post_json("/rsi", json{{"op", "audit"}}, aud, 30) && jval<bool>(aud, "ok", false);
+                telem.emit({{"ev", "audit"}, {"gen", g}, {"ok", aud_ok ? 1 : 0}, {"hash", jval<std::string>(aud, "hash", "")}});
 
                 GateResult cand;
                 std::string cand_think, cand_ans;
@@ -1149,13 +1159,13 @@ int main(int argc, char ** argv) {
                         accepted_gens++;
                         std::string dp = cfg.work_dir + "/accepted_gen" + std::to_string(accepted_gens) + ".rsidelta";
                         json cresp;
-                        if (hc.post_json("/rsi", json{{"op", "commit"}, {"delta_path", dp}}, cresp, 60) && cresp.value("ok", false)) {
+                        if (hc.post_json("/rsi", json{{"op", "commit"}, {"delta_path", dp}}, cresp, 60) && jval<bool>(cresp, "ok", false)) {
                             std::printf("[LIVE VRAM COMMIT] gen=%d saved=%s (%d F32 tensors active permanently for OMP & RSI!)\n",
-                                        accepted_gens, dp.c_str(), st.value("editable_tensors", 300));
+                                        accepted_gens, dp.c_str(), edit_tensors_n);
                             std::fflush(stdout);
                             telem.emit({
                                 {"ev", "hotload"}, {"turn_seq", tseq},
-                                {"applied", st.value("editable_tensors", 300)},
+                                {"applied", edit_tensors_n},
                                 {"max_rel", mxrel}
                             });
                             bool mirror_ok = false;
@@ -1191,11 +1201,13 @@ int main(int argc, char ** argv) {
                         }
                     } else {
                         // Roll back ONLY the uncommitted trial back to the LAST COMMITTED gen (NEVER resets to baseline!)
-                        hc.post_json("/rsi", json{{"op", "restore"}}, st, 30);
+                        json r_rst;
+                        hc.post_json("/rsi", json{{"op", "restore"}}, r_rst, 30);
                         dump_weights("KEPT_COMMITTED_GEN_" + std::to_string(accepted_gens), tseq);
                     }
                 } else {
-                    hc.post_json("/rsi", json{{"op", "restore"}}, st, 30);
+                    json r_rst;
+                    hc.post_json("/rsi", json{{"op", "restore"}}, r_rst, 30);
                     dump_weights("KEPT_COMMITTED_GEN_" + std::to_string(accepted_gens), tseq);
                 }
                 // Immediately disarm micro-barrier so OMP Slot 0 resumes with ZERO hang!
