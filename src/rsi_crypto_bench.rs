@@ -629,6 +629,7 @@ impl Drop for RsiLockGuard {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut n_ticks: usize = 100;
+    let mut forever = false;
     let mut horizon_ms: u64 = 2000;
     let mut port: u16 = 8200;
     let mut fee_bps: f64 = 0.2;
@@ -637,8 +638,17 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--forever" | "--continuous" => {
+                forever = true;
+                i += 1;
+            }
             "--ticks" if i + 1 < args.len() => {
-                n_ticks = args[i + 1].parse().unwrap_or(100).max(2);
+                let parsed = args[i + 1].parse::<usize>().unwrap_or(100);
+                if parsed == 0 {
+                    forever = true;
+                } else {
+                    n_ticks = parsed.max(2);
+                }
                 i += 2;
             }
             "--horizon" if i + 1 < args.len() => {
@@ -665,7 +675,7 @@ fn main() {
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: rsi-crypto-bench [--ticks 100] [--horizon-ms 2000] [--horizon SEC] [--port 8200] [--fee-bps 0.2] [--persist-gguf]");
+                println!("Usage: rsi-crypto-bench [--forever | --ticks N (0=forever)] [--horizon-ms 2000] [--horizon SEC] [--port 8200] [--fee-bps 0.2] [--persist-gguf]");
                 return;
             }
             _ => i += 1,
@@ -679,11 +689,12 @@ fn main() {
     let base_url = format!("http://127.0.0.1:{}", port);
     let t0 = Instant::now();
 
+    let ticks_lbl = if forever { String::from("FOREVER") } else { n_ticks.to_string() };
     println!("==========================================================================");
     println!("  INKBLOT HFT ACTIVE BUY/SELL CRYPTO RSI BENCHMARK (ZERO REAL MONEY)");
     println!(
         "  Server: {} | Ticks: {} | Horizon: {}ms | Fee: {:.1} bps/fill | Start: $10,000.00",
-        base_url, n_ticks, horizon_ms, fee_bps
+        base_url, ticks_lbl, horizon_ms, fee_bps
     );
     println!("==========================================================================");
 
@@ -748,7 +759,21 @@ fn main() {
     let mut post_commit_misses: usize = 0;
     let mut rollbacks: usize = 0;
 
-    for tick in 1..=n_ticks {
+    let mut tick: usize = 0;
+    loop {
+        tick += 1;
+        if !forever && tick > n_ticks {
+            break;
+        }
+        // Keep history bounded in forever mode so RAM stays tiny even after 100,000 ticks!
+        if history.len() > 256 {
+            let drain_n = history.len() - 128;
+            history.drain(0..drain_n);
+        }
+        if recent_log.len() > 64 {
+            let drain_n = recent_log.len() - 32;
+            recent_log.drain(0..drain_n);
+        }
         let cur = match fetch_live_market() {
             Some(m) => m,
             None => {
@@ -805,7 +830,7 @@ fn main() {
 
         let tape_summary = format!(
             "Tick {}/{} ({}) | TREND={} | BTC=${:.2} sprd={:.2}bps | Ret 1t={:+.2} 3t={:+.2} 5t={:+.2} 10t={:+.2}bps | ETH={:+.2} SOL={:+.2} | Pos={} ({:+.4}BTC @${:.1}) | Unr=${:+.2} ({:+.2}bps) | Real=${:+.2} | Eq=${:.2} | Fills B:{} S:{} | {}",
-            tick, n_ticks, cur.source, trend_lbl, cur.btc_last, spread_bps,
+            tick, ticks_lbl, cur.source, trend_lbl, cur.btc_last, spread_bps,
             r1_bps, r3_bps, r5_bps, r10_bps, eth_r1, sol_r1,
             portf.pos_label(), portf.btc_qty, portf.avg_entry,
             pre_unreal, pre_unreal_bps, portf.realized_usd, pre_eq, portf.buys, portf.sells, risk_alert
@@ -1272,9 +1297,9 @@ fn main() {
         );
 
         println!(
-            "[TICK {:2}/{}] {} | RSI: {} (dL={:+.4}, H={:.2}, N={}, W={}, tok/s={:.1})",
+            "[TICK {:3}/{}] {} | RSI: {} (dL={:+.4}, H={:.2}, N={}, W={}, tok/s={:.1})",
             tick,
-            n_ticks,
+            ticks_lbl,
             summary_line,
             if committed_this {
                 format!("COMMIT gen={}", committed_gens)
