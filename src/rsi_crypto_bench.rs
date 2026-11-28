@@ -93,7 +93,8 @@ impl Portfolio {
     }
 
     // Execute real BUY or SELL order at live BID/ASK with fee_bps; returns (did_fill, fill_realized_usd, fill_desc)
-    fn execute(&mut self, act: OrderAct, snap: &MarketSnap, fee_bps: f64) -> (bool, f64, String) {
+    // Symmetric regime-flipping: BUY covers SHORT & goes 50% LONG; SELL closes LONG & flips 50% SHORT on downtrend!
+    fn execute(&mut self, act: OrderAct, snap: &MarketSnap, fee_bps: f64, bearish_flip: bool) -> (bool, f64, String) {
         let fee_rate = fee_bps / 10_000.0;
         let eq = self.equity(snap.btc_last).max(100.0);
         let clip_usd = eq * 0.50; // 50% active clip per trade
@@ -166,7 +167,22 @@ impl Portfolio {
                     if trade_pnl > 0.0 {
                         self.winning_closes += 1;
                     }
-                    (true, trade_pnl, format!("SELL {:.4}BTC@{:.2}", sell_qty, px))
+                    // Symmetric regime flip: if selling into a downtrend, also open 50% SHORT!
+                    if bearish_flip {
+                        let new_eq = self.equity(snap.btc_last).max(100.0);
+                        let short_usd = new_eq * 0.50;
+                        if short_usd > 50.0 {
+                            let sfee = short_usd * fee_rate;
+                            let sqty = short_usd / px;
+                            self.cash_usd += short_usd - sfee;
+                            self.btc_qty = -sqty;
+                            self.avg_entry = px;
+                            self.fees_usd += sfee;
+                        }
+                        (true, trade_pnl, format!("SELL+SHORT@{:.2}", px))
+                    } else {
+                        (true, trade_pnl, format!("SELL {:.4}BTC@{:.2}", sell_qty, px))
+                    }
                 } else {
                     // Open or add SHORT up to 95% of equity
                     let cur_short_val = (-self.btc_qty) * px;
@@ -406,13 +422,25 @@ fn fetch_live_market() -> Option<MarketSnap> {
 }
 
 fn parse_order(text: &str) -> OrderAct {
-    // Strip thinking block if model emitted <|content_text|>
     let body = if let Some(pos) = text.rfind("<|content_text|>") {
         &text[pos + "<|content_text|>".len()..]
     } else {
         text
     };
-    let up = body.to_uppercase();
+    let up = body.trim().to_uppercase();
+    // Since prompt prefills `ORDER: `, first token directly gives BUY / SELL / HOLD!
+    if let Some(first_line) = up.lines().next() {
+        let fl = first_line.trim();
+        if fl.starts_with("BUY") || fl.starts_with("LONG") {
+            return OrderAct::Buy;
+        }
+        if fl.starts_with("SELL") || fl.starts_with("SHORT") {
+            return OrderAct::Sell;
+        }
+        if fl.starts_with("HOLD") || fl.starts_with("FLAT") {
+            return OrderAct::Hold;
+        }
+    }
     for line in up.lines() {
         let l = line.trim();
         if l.starts_with("ORDER:") || l.starts_with("ACTION:") || l.contains("ORDER:") || l.contains("ACTION:") {
@@ -747,12 +775,13 @@ fn main() {
             recent_log.iter().rev().take(4).cloned().collect::<Vec<_>>().join("\n")
         };
 
+        // Prefill right up to `ORDER: ` so Token #1 is literally BUY / SELL / HOLD (0 thinking truncation + direct logit RSI!)
         let prompt = format!(
-            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT ACTIVE PAPER-TRADING CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nRULES (fee={:.1}bps/fill, HOLD=0 fee):\n1. NEVER stay SHORT while TREND=UPTREND or Unr < -1.5bps: immediately BUY to cover & go LONG!\n2. NEVER stay LONG while TREND=DOWNTREND or Unr < -1.5bps: immediately SELL to exit & protect capital!\n3. Take profits (SELL LONG / BUY SHORT) when Unr > +2.0bps and momentum turns.\n4. Only HOLD when your position matches TREND and is profitable.\nOutput strictly:\nORDER: BUY or SELL or HOLD\nTHESIS: one short sentence.<|end_message|><|message_model|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT SYMMETRIC LONG/SHORT CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nRULES (fee={:.1}bps/fill, HOLD=0 fee):\n1. UPTREND or SHORT bleeding -> BUY (enter/add LONG or cover SHORT & flip LONG).\n2. DOWNTREND or LONG bleeding -> SELL (exit LONG & flip SHORT to profit on drops!).\n3. Profit-take when Unr > +2.0bps and momentum stalls.\n4. HOLD only when position matches TREND and is profitable.\nReply strictly with BUY, SELL, or HOLD followed by a 1-line THESIS.<|end_message|><|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>ORDER: ",
             tape_summary, past_ctx, fee_bps
         );
         let comp_body = format!(
-            "{{\"prompt\":\"{}\",\"id_slot\":0,\"n_predict\":32,\"temperature\":0.30,\"top_p\":0.92,\"seed\":{},\"cache_prompt\":false,\"stop\":[\"<|content_model_end_sampling|>\",\"<|message_user|>\",\"<|endoftext|>\"]}}",
+            "{{\"prompt\":\"{}\",\"id_slot\":0,\"n_predict\":24,\"temperature\":0.30,\"top_p\":0.92,\"seed\":{},\"cache_prompt\":false,\"stop\":[\"<|content_model_end_sampling|>\",\"<|message_user|>\",\"<|end_message|>\",\"<|endoftext|>\"]}}",
             json_escape(&prompt),
             4242 + tick * 131
         );
@@ -793,7 +822,8 @@ fn main() {
         let order = parse_order(&resp_text);
 
         // 1. Execute actual paper BUY/SELL/HOLD fill at live BID/ASK right now!
-        let (did_fill, _fill_pnl, fill_desc) = portf.execute(order, &cur, fee_bps);
+        let bearish_flip = trend_lbl == "DOWNTREND" || r5_bps < -0.4;
+        let (did_fill, _fill_pnl, fill_desc) = portf.execute(order, &cur, fee_bps, bearish_flip);
         if portf.btc_qty.abs() < 1e-8 {
             idle_cash_streak += 1;
         } else {
@@ -928,12 +958,13 @@ fn main() {
         } else {
             OrderAct::Hold
         };
+        // Direct 1st-token contrastive targets aligned with `ORDER: ` prefill -> 10x sharper NS-EGGROLL logit gradient!
         let win_body = format!(
-            "<|content_thinking|>Active trade settlement: BTC moved {:+.2} bps ({:.2} -> {:.2}) over {}ms (fee {:.1} bps/fill). From {} position, optimal active order was {} ({:+.2} bps).<|end_message|><|message_model|><|content_text|>ORDER: {}\nTHESIS: Execute {} on live momentum/spread setup to capture {:+.2} bps and actively manage realized PnL.<|end_message|>",
-            move_bps, cur.btc_last, next.btc_last, horizon_ms, fee_bps, portf.pos_label(), best_ord.as_str(), best_bps, best_ord.as_str(), best_ord.as_str(), best_bps
+            "{}\nTHESIS: {} on BTC {:+.2}bps (5t {:+.2}bps, {}) captures {:+.2}bps.<|end_message|>",
+            best_ord.as_str(), best_ord.as_str(), move_bps, r5_bps, trend_lbl, best_bps
         );
         let lose_body = format!(
-            "<|content_thinking|>Suboptimal passive or wrong-way order.<|end_message|><|message_model|><|content_text|>ORDER: {}\nTHESIS: Ignore live tape momentum and exit discipline.<|end_message|>",
+            "{}\nTHESIS: Wrong-way passive or counter-trend order.<|end_message|>",
             worst_ord.as_str()
         );
 
