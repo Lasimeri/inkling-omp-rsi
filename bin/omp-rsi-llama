@@ -227,7 +227,7 @@ else
   if [[ -n "$reload_reason" ]]; then
     srv_busy="$(curl -fsS --max-time 2 -X POST "http://127.0.0.1:${port}/rsi" -H "Content-Type: application/json" -d '{"op":"status"}' 2>/dev/null \
       | jq -r 'if (.slot0_busy == true or .slot1_busy == true or .rsi_locked == true) then "yes" else "no" end' 2>/dev/null || echo "no")"
-    if pgrep -x rsi-crypto-bench >/dev/null 2>&1; then
+    if pgrep -f '/bin/rsi-crypto-bench' >/dev/null 2>&1; then
       srv_busy="yes"
     fi
     if [[ "$srv_busy" == "no" ]]; then
