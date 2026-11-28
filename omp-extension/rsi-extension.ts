@@ -49,7 +49,8 @@ let editTensorsN = 300;
 let lastPrompt = "";
 let lastAssistantThinking = "";
 let lastAssistantAnswer = "";
-let committedThisRun = false;
+let trainingInFlight = false;
+const seenToolCallIds = new Set<string>();
 let diskMirrorQueue: Promise<void> = Promise.resolve();
 
 interface RegretEntry {
@@ -325,10 +326,12 @@ function extractTextFromContent(content: unknown): { text: string; thinking: str
 function detectToolFailureSignature(s: string): string | null {
   const low = s.toLowerCase();
   const patterns = [
-    "error[e", "command exited with code", "exit status 1", "exit code 1",
-    "compilation failed", "assertion failed", "panicked at", "test result: failed",
-    "undefined symbol", "undefined reference", "segmentation fault", "shader",
-    "validation error", "cannot find", "no such file", "permission denied",
+    "blocked by tool policy", "blocked by user policy", "is blocked by",
+    "use the 'read' tool instead", "error[e", "command exited with code",
+    "exit status 1", "exit code 1", "compilation failed", "assertion failed",
+    "panicked at", "test result: failed", "undefined symbol", "undefined reference",
+    "segmentation fault", "shader", "validation error", "invalid arguments",
+    "cannot find", "no such file", "permission denied",
   ];
   for (const p of patterns) {
     if (low.includes(p)) {
@@ -770,9 +773,72 @@ export default function rsiExtension(pi: any) {
     }
   })();
 
+  // Helper to ingest ANY tool result (from `tool_result` hook OR `turn_end.toolResults`,
+  // catching pre-execution policy blocks like `Tool "bash" is blocked by tool policy`!)
+  function ingestToolOutcome(raw: any): void {
+    if (!raw || typeof raw !== "object") return;
+    const callId = String(raw.toolCallId || raw.id || "");
+    if (callId && seenToolCallIds.has(callId)) return;
+    if (callId) {
+      seenToolCallIds.add(callId);
+      if (seenToolCallIds.size > 512) seenToolCallIds.clear();
+    }
+    const toolName = String(raw.toolName || raw.name || "tool");
+    if (toolName === "rsi_learn_and_commit" || toolName === "rsi_weights_status" || toolName === "rsi_regrets") return;
+    const { text } = extractTextFromContent(raw.content);
+    if (!text && !raw.isError) return;
+    // Avoid recursive meta-regret loops if the model accidentally ran an rsi_* name inside bash
+    if (text.includes("rsi_regrets:") || text.includes("rsi_learn_and_commit:") || text.includes("rsi_weights_status:")) return;
+    const sig = detectToolFailureSignature(text);
+    const isErr = Boolean(raw.isError) || sig !== null;
+    if (isErr) {
+      recordRegret({
+        kind: "tool_error",
+        sourceTool: toolName,
+        signature: sig || `${toolName}_error`,
+        taskGoal: lastPrompt || `Tool failure in ${toolName}`,
+        mistakeTrace: `${lastAssistantThinking}\n${lastAssistantAnswer}`,
+        errorOutput: `${toolName}: ${text.slice(0, 420)}`,
+      });
+    } else if (text.length > 0) {
+      passedThisRun.push({
+        tool: toolName,
+        summary: `${toolName}: ${text.slice(0, 400)}`,
+        thinking: lastAssistantThinking.slice(0, 700),
+        answer: lastAssistantAnswer.slice(0, 700),
+        ts: Date.now(),
+      });
+      if (passedThisRun.length > 12) passedThisRun.shift();
+    }
+  }
+
+  async function maybeResolveOpenRegretsNow(trigger: string): Promise<void> {
+    if (trainingInFlight) return;
+    const openRegrets = regretLedger.filter((r) => !r.resolved);
+    if (openRegrets.length === 0 || passedThisRun.length === 0) return;
+    const pass = passedThisRun[passedThisRun.length - 1];
+    const target = [...openRegrets]
+      .filter((r) => r.ts <= pass.ts)
+      .sort((a, b) => b.regretScore - a.regretScore || b.ts - a.ts)[0];
+    if (!target) return;
+
+    trainingInFlight = true;
+    try {
+      await runRegretDrivenWeightUpdate({
+        source: trigger,
+        taskGoal: target.taskGoal || lastPrompt || "Resolve prior tool/policy regret",
+        failedAttempt: `${target.errorOutput}\n${target.mistakeTrace}`,
+        verifiedSolution: `${pass.answer || lastAssistantAnswer}\n${pass.thinking || lastAssistantThinking}\n[Verified tool recovery: ${pass.summary.slice(0, 300)}]`,
+        verificationEvidence: `Resolved regret (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}) via ${pass.tool}: ${pass.summary.slice(0, 240)}`,
+        targetRegret: target,
+      });
+    } finally {
+      trainingInFlight = false;
+    }
+  }
+
   // 1. Detect cross-turn USER CORRECTIONS & inject active unresolved regrets into the model's context!
   pi.on("before_agent_start", async (event: any) => {
-    committedThisRun = false;
     passedThisRun = [];
     const userPrompt = typeof event?.prompt === "string" ? event.prompt : "";
 
@@ -804,7 +870,7 @@ export default function rsiExtension(pi: any) {
       `\n\n[IN-OMP REGRET-DRIVEN RECURSIVE SELF-IMPROVEMENT (LIVE VRAM + ASYNC NVMe MIRROR)]\n` +
       `You improve your own weights in real time on 127.0.0.1:${PORT} from the regrets of your mistakes.\n` +
       `- Always verify code, paths, shaders, and builds with OMP's real tools (cargo check/build/test, bash, read).\n` +
-      `- Every compiler/tool error and user correction is logged automatically as an explicit mistake regret (rho). Once you verify a real fix with OMP tools, call \`rsi_learn_and_commit\` directly as a native tool call (NEVER via bash) to permanently update your 300 FP32 loop/router/res/conv weights in VRAM + async NVMe mirror (48 MoE experts stay 0% frozen).\n` +
+      `- Every compiler/tool error, policy block, and user correction is logged automatically as an explicit mistake regret (rho) and trained in real time between turns as soon as your recovery tool succeeds. You can also call \`rsi_learn_and_commit\` directly as a native tool call (NEVER via bash).\n` +
       `- Call \`rsi_regrets\` or \`rsi_weights_status\` directly as native tool calls (NEVER via bash) to inspect your regret ledger and live VRAM weight diffs.` +
       regretBlock;
 
@@ -814,37 +880,12 @@ export default function rsiExtension(pi: any) {
     return undefined;
   });
 
-  // 2. Capture REAL tool failures (as persistent regrets) and REAL passing verifications!
+  // 2. Capture REAL tool failures & passing verifications from `tool_result`
   pi.on("tool_result", async (event: any) => {
-    const toolName = String(event?.toolName || event?.name || "tool");
-    if (toolName === "rsi_learn_and_commit" || toolName === "rsi_weights_status" || toolName === "rsi_regrets") return;
-    const { text } = extractTextFromContent(event?.content);
-    // Avoid recursive meta-regret loops if the model accidentally ran an rsi_* name inside bash
-    if (text.includes("rsi_regrets:") || text.includes("rsi_learn_and_commit:") || text.includes("rsi_weights_status:")) return;
-    const sig = detectToolFailureSignature(text);
-    const isErr = Boolean(event?.isError) || sig !== null;
-    if (isErr) {
-      recordRegret({
-        kind: "tool_error",
-        sourceTool: toolName,
-        signature: sig || `${toolName}_error`,
-        taskGoal: lastPrompt || `Tool failure in ${toolName}`,
-        mistakeTrace: `${lastAssistantThinking}\n${lastAssistantAnswer}`,
-        errorOutput: `${toolName}: ${text.slice(0, 420)}`,
-      });
-    } else if (text.length > 0) {
-      passedThisRun.push({
-        tool: toolName,
-        summary: `${toolName}: ${text.slice(0, 400)}`,
-        thinking: lastAssistantThinking.slice(0, 700),
-        answer: lastAssistantAnswer.slice(0, 700),
-        ts: Date.now(),
-      });
-      if (passedThisRun.length > 8) passedThisRun.shift();
-    }
+    ingestToolOutcome(event);
   });
 
-  // 3. Track assistant reasoning & output on each OMP turn
+  // 3. Track assistant reasoning + catch policy-blocked toolResults + REAL-TIME INTER-TURN ADJUSTMENT!
   pi.on("turn_end", async (event: any) => {
     const msg = event?.message;
     if (msg && msg.content) {
@@ -852,29 +893,19 @@ export default function rsiExtension(pi: any) {
       if (thinking) lastAssistantThinking = thinking;
       if (text) lastAssistantAnswer = text;
     }
+    if (Array.isArray(event?.toolResults)) {
+      for (const tr of event.toolResults) {
+        ingestToolOutcome(tr);
+      }
+    }
+    // Immediately adjust live VRAM weights BETWEEN turns (Slot 0 is 100% idle right here!)
+    // whenever a prior tool failure / policy block was just recovered by a passing tool call!
+    await maybeResolveOpenRegretsNow("AUTO-TURN-END-RECOVERY");
   });
 
-  // 4. Automatic cross-turn regret resolution at agent_end (Slot 0 is naturally 100% IDLE!)
+  // 4. Final catch-all at agent_end for any remaining resolved regrets
   pi.on("agent_end", async () => {
-    if (committedThisRun) return;
-    const openRegrets = regretLedger.filter((r) => !r.resolved);
-    if (openRegrets.length === 0 || passedThisRun.length === 0) return;
-    // Pick the highest-regret (or most recent) unresolved mistake that predates our passing tool proof!
-    const pass = passedThisRun[passedThisRun.length - 1];
-    const target = [...openRegrets]
-      .filter((r) => r.ts < pass.ts)
-      .sort((a, b) => b.regretScore - a.regretScore || b.ts - a.ts)[0];
-    if (!target) return;
-
-    committedThisRun = true;
-    await runRegretDrivenWeightUpdate({
-      source: "AUTO-REGRET-RESOLVED",
-      taskGoal: target.taskGoal || lastPrompt || "Resolve prior mistake regret",
-      failedAttempt: `${target.errorOutput}\n${target.mistakeTrace}`,
-      verifiedSolution: `${pass.answer || lastAssistantAnswer}\n${pass.thinking || lastAssistantThinking}`,
-      verificationEvidence: `Resolved regret (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}) verified by ${pass.tool}: ${pass.summary.slice(0, 260)}`,
-      targetRegret: target,
-    });
+    await maybeResolveOpenRegretsNow("AUTO-AGENT-END-RECOVERY");
   });
 
   // 5. Native Tool: `rsi_learn_and_commit` (resolves open regret & updates live VRAM + async NVMe)
@@ -882,7 +913,7 @@ export default function rsiExtension(pi: any) {
     name: "rsi_learn_and_commit",
     label: "RSI Regret-Driven Live Weight Update",
     description:
-      "Distill a verified mistake-regret -> fix lesson (plus replay of prior resolved regrets) into Inkblot-2-mini's 300 FP32 loop/router/res/conv weights in live RTX 3090 Ti VRAM and queue async NVMe disk mirroring. Call after verifying a fix with real OMP tools.",
+      "Distill a verified mistake-regret -> fix lesson (plus replay of prior resolved regrets) into Inkblot-2-mini's 300 FP32 loop/router/res/conv weights in live RTX 3090 Ti VRAM and queue async NVMe disk mirroring. Call directly as a native tool (never via bash).",
     parameters: {
       type: "object",
       properties: {
@@ -894,21 +925,28 @@ export default function rsiExtension(pi: any) {
       required: ["task_goal", "failed_attempt_or_error", "verified_solution", "verification_evidence"],
     },
     async execute(_id: string, params: Record<string, unknown>) {
-      committedThisRun = true;
-      const openTop = regretLedger.filter((r) => !r.resolved).sort((a, b) => b.regretScore - a.regretScore)[0];
-      const res = await runRegretDrivenWeightUpdate({
-        source: "TOOL-REGRET-FIX",
-        taskGoal: String(params?.task_goal || openTop?.taskGoal || lastPrompt || "OMP task"),
-        failedAttempt: String(params?.failed_attempt_or_error || openTop?.errorOutput || ""),
-        verifiedSolution: String(params?.verified_solution || ""),
-        verificationEvidence: String(params?.verification_evidence || "verified in OMP"),
-        targetRegret: openTop,
-      });
-      return {
-        content: [{ type: "text", text: res.summary }],
-        details: res,
-        isError: !res.ok,
-      };
+      if (trainingInFlight) {
+        return { content: [{ type: "text", text: "RSI update already running on Slot 1." }], isError: false };
+      }
+      trainingInFlight = true;
+      try {
+        const openTop = regretLedger.filter((r) => !r.resolved).sort((a, b) => b.regretScore - a.regretScore)[0];
+        const res = await runRegretDrivenWeightUpdate({
+          source: "TOOL-REGRET-FIX",
+          taskGoal: String(params?.task_goal || openTop?.taskGoal || lastPrompt || "OMP task"),
+          failedAttempt: String(params?.failed_attempt_or_error || openTop?.errorOutput || ""),
+          verifiedSolution: String(params?.verified_solution || ""),
+          verificationEvidence: String(params?.verification_evidence || "verified in OMP"),
+          targetRegret: openTop,
+        });
+        return {
+          content: [{ type: "text", text: res.summary }],
+          details: res,
+          isError: !res.ok,
+        };
+      } finally {
+        trainingInFlight = false;
+      }
     },
   });
 
