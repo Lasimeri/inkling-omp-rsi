@@ -876,23 +876,34 @@ int main(int argc, char ** argv) {
         OmpTrace tr;
         tr.kv_hash = kv_h;
         tr.n_kv = n_kv;
+        bool has_explicit_user = (tail_txt.rfind("<|message_user|>") != std::string::npos);
         extract_last_stage_parts(tail_txt, tr.user_prompt, tr.omp_think, tr.omp_ans);
-        if (tr.user_prompt.empty() && tr.omp_think.empty()) {
-            tr.user_prompt = tail_txt.size() > 800 ? tail_txt.substr(tail_txt.size() - 800) : tail_txt;
-        }
 
-        // Skip non-goal OMP housekeeping requests (e.g. session title-generator or tiny pings)
+        // Skip OMP hidden background maintenance jobs (startup memory consolidation,
+        // title-generator, compaction, or system-only turns with no real user prompt!)
         std::string low_up = to_lower_ascii(tr.user_prompt);
-        bool is_housekeeping = (n_gen < 12) ||
-                               (low_up.find("generate a concise title") != std::string::npos) ||
-                               (low_up.find("short title for this conversation") != std::string::npos) ||
-                               (low_up.find("summarize the conversation into a title") != std::string::npos);
+        std::string low_tail = to_lower_ascii(tail_txt);
+        bool is_housekeeping =
+            (n_gen < 12) ||
+            (!has_explicit_user && tr.user_prompt.empty()) ||
+            (low_up.find("generate a concise title") != std::string::npos) ||
+            (low_up.find("short title for this conversation") != std::string::npos) ||
+            (low_up.find("summarize the conversation into a title") != std::string::npos) ||
+            (low_tail.find("memory_summary") != std::string::npos) ||
+            (low_tail.find("memory_md") != std::string::npos) ||
+            (low_tail.find("raw_memories") != std::string::npos) ||
+            (low_tail.find("rollout_summary") != std::string::npos) ||
+            (low_up.find("consolidate memories") != std::string::npos) ||
+            (low_up.find("memory consolidation") != std::string::npos);
         if (is_housekeeping) {
-            std::printf("[TURN #%llu] skipped OMP housekeeping turn (Slot0=%d/128K tok, gen=%d) -> standing by\n",
-                        (unsigned long long)tseq, n_kv, n_gen);
+            std::printf("[TURN #%llu] skipped OMP background maintenance turn (Slot0=%d/128K tok, gen=%d, user_prompt=%zuB) -> staying IDLE\n",
+                        (unsigned long long)tseq, n_kv, n_gen, tr.user_prompt.size());
             std::fflush(stdout);
             hc.post_json("/rsi", json{{"op", "turn_done"}, {"turn_seq", tseq}}, st_bar, 10);
             continue;
+        }
+        if (tr.user_prompt.empty() && tr.omp_think.empty()) {
+            tr.user_prompt = tail_txt.size() > 800 ? tail_txt.substr(tail_txt.size() - 800) : tail_txt;
         }
 
         tr.mistake = detect_omp_mistake_signal(tail_txt, tr.user_prompt);
