@@ -28,19 +28,63 @@ slot_dir="$root/runs/kv-slots"
 live_dir="$root/runs/live"
 export TMPDIR="$root/runs/tmp"
 
+# Helper: ensure a live tmux session has the rsi-dashboard companion pane intact
+ensure_tmux_dashboard_pane() {
+  local sock="$1" sess="$2"
+  local n_panes
+  n_panes="$(tmux -L "$sock" list-panes -t "${sess}:0" 2>/dev/null | wc -l | tr -dc '0-9' || echo 0)"
+  if (( ${n_panes:-0} < 2 )); then
+    local cols split_flag pct
+    cols="$(tput cols 2>/dev/null || echo 160)"
+    if (( cols >= 150 )); then
+      split_flag="-h"; pct="${RSI_TUI_PCT:-44}%"
+    else
+      split_flag="-v"; pct="${RSI_TUI_PCT:-38}%"
+    fi
+    tmux -L "$sock" split-window -d -t "${sess}:0.0" "$split_flag" -l "$pct" \
+      "$root/bin/watch-rsi-dashboard.sh" "$live_dir" "$port" 2>/dev/null || true
+  fi
+}
+
+# Helper: find the best live omp-rsi tmux session (preferring sessions with a live omp process)
+find_live_tmux_session() {
+  local sock="$1"
+  local pref="${RSI_TMUX_SESSION:-omp-rsi}"
+  if tmux -L "$sock" has-session -t "$pref" 2>/dev/null; then
+    echo "$pref"
+    return 0
+  fi
+  local s pid
+  while read -r _ s; do
+    [[ -n "$s" ]] || continue
+    pid="$(tmux -L "$sock" list-panes -t "${s}:0" -F '#{pane_pid}' 2>/dev/null | head -n1 || true)"
+    if [[ -n "$pid" ]] && pgrep -P "$pid" -f '/\.local/bin/omp' >/dev/null 2>&1; then
+      echo "$s"
+      return 0
+    fi
+  done < <(tmux -L "$sock" list-sessions -F '#{session_activity} #{session_name}' 2>/dev/null | sort -rn || true)
+  tmux -L "$sock" list-sessions -F '#{session_activity} #{session_name}' 2>/dev/null | sort -rn | head -n1 | awk '{print $2}' || true
+}
+
 # Fast-path single-window SSH session management (instant, skips server startup checks!)
+force_new_session="${RSI_NEW_SESSION:-0}"
 case "${1:-}" in
+  --new)
+    force_new_session=1
+    shift
+    ;;
   -a|--attach|attach)
     export TMUX_TMPDIR="$root/runs/tmp"
     tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
     target="${2:-}"
     if [[ -z "$target" ]]; then
-      target="$(tmux -L "$tmux_sock" list-sessions -F '#{session_activity} #{session_name}' 2>/dev/null | sort -rn | head -n1 | awk '{print $2}' || true)"
+      target="$(find_live_tmux_session "$tmux_sock")"
     fi
     if [[ -z "$target" ]]; then
       echo "omp-rsi-llama: no active single-window sessions found. Run 'omp-rsi-llama' to start one." >&2
       exit 1
     fi
+    ensure_tmux_dashboard_pane "$tmux_sock" "$target"
     if [[ -n "${TMUX:-}" && "${TMUX}" == *"/${tmux_sock},"* ]]; then
       exec tmux -L "$tmux_sock" switch-client -t "$target"
     fi
@@ -49,7 +93,7 @@ case "${1:-}" in
   --ls|--sessions|sessions)
     export TMUX_TMPDIR="$root/runs/tmp"
     tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
-    tmux -L "$tmux_sock" list-sessions -F '#{session_name}  (#{session_windows}w, attached=#{session_attached}, created=#{t:session_created})' 2>/dev/null \
+    tmux -L "$tmux_sock" list-sessions -F '#{session_name}  (#{session_windows}w, panes=#{window_panes}, attached=#{session_attached}, created=#{t:session_created})' 2>/dev/null \
       || { echo "omp-rsi-llama: no active single-window sessions." >&2; exit 0; }
     exit 0
     ;;
@@ -366,15 +410,29 @@ if (( use_single_window == 1 )); then
   # Case B: Fresh local terminal or SSH session -> dedicated single-window tmux cockpit (never /tmp!)
   export TMUX_TMPDIR="$root/runs/tmp"
   tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
-  tmux_sess="${RSI_TMUX_SESSION:-omp-rsi-$$}"
+
+  # Default behavior: reattach to an existing live omp-rsi session (preserving BOTH omp & rsi-dashboard!)
+  # Pass --new (or RSI_NEW_SESSION=1) to explicitly spawn a separate parallel session.
+  if (( force_new_session == 0 )) && [[ $# -eq 0 ]]; then
+    existing_sess="$(find_live_tmux_session "$tmux_sock")"
+    if [[ -n "$existing_sess" ]]; then
+      echo "[omp-rsi-llama] Reattaching to live session '${existing_sess}' (pass --new to start a fresh one)..." >&2
+      ensure_tmux_dashboard_pane "$tmux_sock" "$existing_sess"
+      exec tmux -L "$tmux_sock" attach-session -t "$existing_sess"
+    fi
+  fi
+
+  if (( force_new_session == 1 )); then
+    tmux_sess="${RSI_TMUX_SESSION:-omp-rsi-$$}"
+  else
+    tmux_sess="${RSI_TMUX_SESSION:-omp-rsi}"
+    if tmux -L "$tmux_sock" has-session -t "$tmux_sess" 2>/dev/null; then
+      tmux_sess="omp-rsi-$$"
+    fi
+  fi
 
   omp_cmd_q="$(printf '%q ' "${omp_cmd[@]}")"
   pane0_cmd="export TMPDIR=$(printf '%q' "$TMPDIR") TMUX_TMPDIR=$(printf '%q' "$TMUX_TMPDIR") INKBLOT_OMP_PORT=$(printf '%q' "$port"); ${omp_cmd_q}; rc=\$?; tmux -L $(printf '%q' "$tmux_sock") kill-session -t $(printf '%q' "$tmux_sess") 2>/dev/null || true; exit \$rc"
-
-  # If user explicitly named a reusable RSI_TMUX_SESSION that already exists, re-attach directly (great for SSH resume!)
-  if [[ -n "${RSI_TMUX_SESSION:-}" ]] && tmux -L "$tmux_sock" has-session -t "$tmux_sess" 2>/dev/null; then
-    exec tmux -L "$tmux_sock" attach-session -t "$tmux_sess"
-  fi
 
   tmux -L "$tmux_sock" -f /dev/null new-session -d -s "$tmux_sess" -c "$PWD" -x "$cols" -y "$lines" \
     bash -c "$pane0_cmd"
