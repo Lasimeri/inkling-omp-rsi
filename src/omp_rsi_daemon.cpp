@@ -830,35 +830,47 @@ int main(int argc, char ** argv) {
     // Arm the micro-barrier (30s ceiling) ONLY during the short GPU ZO weight-edit + commit window!
     json st_bar;
     hc.post_json("/rsi", json{{"op", "set_barrier"}, {"enabled", false}, {"timeout_ms", 30000}}, st_bar, 10);
+
+    // CRITICAL: Anchor last_turn_seq to server's current latest_seq on boot so the daemon NEVER
+    // replays stale pre-boot turns or runs unprompted continuous RSI before the user's first OMP prompt!
     uint64_t last_turn_seq = 0;
-    int accepted_gens = 0;
+    {
+        json init_pt;
+        if (hc.post_json("/rsi", json{{"op", "poll_turn"}, {"after_seq", (uint64_t)0}}, init_pt, 10) && jval<bool>(init_pt, "ok", false)) {
+            last_turn_seq = jval<uint64_t>(init_pt, "latest_seq", 0);
+            if (last_turn_seq > 0) {
+                hc.post_json("/rsi", json{{"op", "turn_done"}, {"turn_seq", last_turn_seq}}, st_bar, 10);
+            }
+        }
+    }
+    int accepted_gens = jval<int>(st, "committed_gens", 0);
     int round_idx = 0;
     bool announced_wait = false;
 
     while (!g_stop && (cfg.max_gens == 0 || round_idx < cfg.max_gens)) {
         json pt;
         if (!hc.post_json("/rsi", json{{"op", "poll_turn"}, {"after_seq", last_turn_seq}}, pt, 10) ||
-            !pt.value("ok", false)) {
+            !jval<bool>(pt, "ok", false)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
         }
-        if (!pt.value("has_turn", false)) {
+        if (!jval<bool>(pt, "has_turn", false)) {
             if (!announced_wait) {
-                tstream.start_item("STANDING BY FOR NEXT OMP TURN [Single-Model 2x125K=250K Q4_0 GPU]",
-                                   "Slot 0 (125K KV) OMP turns hand off to Slot 1 (125K KV) Meta-Reasoning + live VRAM weight editing.");
-                tstream.emit_verdict(pt.value("slot0_busy", false) ? "OMP SLOT 0 REASONING NOW..." : "IDLE -- READY FOR OMP TURN");
+                tstream.start_item("IDLE -- WAITING FOR NEXT OMP PROMPT [2x125K Q4_0 GPU]",
+                                   "Calibration complete. Standing by -- RSI triggers ONLY after a real OMP prompt turn (no continuous RSI without a goal).");
+                tstream.emit_verdict(jval<bool>(pt, "slot0_busy", false) ? "OMP SLOT 0 REASONING NOW..." : "IDLE -- WAITING FOR OMP PROMPT");
                 announced_wait = true;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
 
         announced_wait = false;
-        uint64_t tseq = pt.value("turn_seq", (uint64_t)0);
-        int n_kv = pt.value("n_tokens", 0);
-        int n_gen = pt.value("n_gen", 0);
-        std::string kv_h = pt.value("kv_hash", std::string(""));
-        std::string tail_txt = pt.value("tail_text", std::string(""));
+        uint64_t tseq = jval<uint64_t>(pt, "turn_seq", 0);
+        int n_kv = jval<int>(pt, "n_tokens", 0);
+        int n_gen = jval<int>(pt, "n_gen", 0);
+        std::string kv_h = jval<std::string>(pt, "kv_hash", "");
+        std::string tail_txt = jval<std::string>(pt, "tail_text", "");
         last_turn_seq = tseq;
 
         OmpTrace tr;
@@ -868,13 +880,28 @@ int main(int argc, char ** argv) {
         if (tr.user_prompt.empty() && tr.omp_think.empty()) {
             tr.user_prompt = tail_txt.size() > 800 ? tail_txt.substr(tail_txt.size() - 800) : tail_txt;
         }
+
+        // Skip non-goal OMP housekeeping requests (e.g. session title-generator or tiny pings)
+        std::string low_up = to_lower_ascii(tr.user_prompt);
+        bool is_housekeeping = (n_gen < 12) ||
+                               (low_up.find("generate a concise title") != std::string::npos) ||
+                               (low_up.find("short title for this conversation") != std::string::npos) ||
+                               (low_up.find("summarize the conversation into a title") != std::string::npos);
+        if (is_housekeeping) {
+            std::printf("[TURN #%llu] skipped OMP housekeeping turn (Slot0=%d/128K tok, gen=%d) -> standing by\n",
+                        (unsigned long long)tseq, n_kv, n_gen);
+            std::fflush(stdout);
+            hc.post_json("/rsi", json{{"op", "turn_done"}, {"turn_seq", tseq}}, st_bar, 10);
+            continue;
+        }
+
         tr.mistake = detect_omp_mistake_signal(tail_txt, tr.user_prompt);
 
         int g = round_idx++;
-        std::printf("[TURN #%llu OMP->RSI R%d] captured Slot 0 turn (%d KV tok, %d gen, think=%zuB, ans=%zuB, mistake=%s, barrier=%s)\n",
+        std::printf("[TURN #%llu OMP->RSI R%d] captured Slot 0 turn (Slot0=%d/128K tok, %d gen, think=%zuB, ans=%zuB, mistake=%s, barrier=%s)\n",
                     (unsigned long long)tseq, g + 1, n_kv, n_gen, tr.omp_think.size(), tr.omp_ans.size(),
                     tr.mistake.detected ? tr.mistake.summary.c_str() : "none",
-                    pt.value("barrier_waiting", false) ? "HELD" : "OPEN");
+                    jval<bool>(pt, "barrier_waiting", false) ? "HELD" : "OPEN");
         std::fflush(stdout);
         telem.emit({
             {"ev", "turn_start"}, {"turn_seq", tseq}, {"n_kv", n_kv},
@@ -919,7 +946,7 @@ int main(int argc, char ** argv) {
                 }
             }
             tstream.start_item(
-                "TURN #" + std::to_string(tseq) + " " + loop_lbl + " [GPU Slot 1 | " + std::to_string(n_kv) + " KV tok]",
+                "TURN #" + std::to_string(tseq) + " " + loop_lbl + " [Slot0: " + std::to_string(n_kv) + "/128K tok]",
                 tr.user_prompt
             );
             if (!generate_on_slot1(hc, cfg.rsi_slot, cur_ptoks, cfg.max_new_tokens, temps[s % 4],

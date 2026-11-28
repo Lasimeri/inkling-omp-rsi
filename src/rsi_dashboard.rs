@@ -366,8 +366,8 @@ impl MonitorState {
                 if let Some(o) = json_str(line, "offload") { self.offload = o; }
                 if let Some(m) = json_num(line, "mmap") { self.mmap_lines = m as i32; }
                 if let Some(z) = json_num(line, "zo_steps") { self.zo_steps = z as i32; }
-                self.turn_state = String::from("IDLE -- Ready for OMP Slot 0 turn (2x125K=250K Q4_0 KV)");
-                self.push_feed(3, format!("[{:5.0}s] Booted {} (mmap: {}, barrier ARMED)",
+                self.turn_state = String::from("IDLE -- Waiting for first OMP prompt (no continuous RSI)");
+                self.push_feed(3, format!("[{:5.0}s] Booted {} (mmap: {}, waiting for OMP prompt)",
                     self.elapsed_s, self.offload, if self.mmap_lines == 0 { "OFF" } else { "ON!" }));
             }
             "vault" => {
@@ -390,8 +390,8 @@ impl MonitorState {
                     self.mistakes_seen += 1;
                     self.last_mistake = if mr.is_empty() { String::from("mistake detected") } else { mr };
                 }
-                self.turn_state = format!("BARRIER HELD -- Turn #{} Slot 1 RSI ({} KV tok)", seq, n_kv);
-                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI ({} KV, {} gen){}",
+                self.turn_state = format!("SLOT 1 RSI -- Turn #{} (Slot0 used: {}/128K tok)", seq, n_kv);
+                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI (Slot0 {}/128K tok, {} gen){}",
                     self.elapsed_s, seq, n_kv, n_gen,
                     if m > 0 { format!(" [MISTAKE: {}]", self.last_mistake) } else { String::new() }));
             }
