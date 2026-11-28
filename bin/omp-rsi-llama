@@ -2,11 +2,11 @@
 # inkling-omp-rsi/bin/omp-rsi-llama
 # Single-model cold-boot launcher:
 #   1) Initializes writable NVMe disk mirror (Inkblot-2-mini-Q4_0.rsi-live.gguf) from immutable baseline
-#   2) Starts or reuses ONE GPU llama-server (:8200, 2x 115K Q4_0 KV cache instances = 230K total
-#      resident in RTX 3090 Ti GDDR6X VRAM: --ctx-size 230400 --parallel 2 --no-kv-unified
+#   2) Starts or reuses ONE GPU llama-server (:8200, 2x 500K unified Q4_0 KV cache = 1M total
+#      in system RAM: --ctx-size 1024000 --parallel 2 --kv-unified --no-kv-offload
 #      --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none, 8 cores)
-#      - Slot 0: OMP live session (dedicated 115K / 115,200-tok persistent GPU Q4_0 KV cache)
-#      - Slot 1: In-OMP 3-Loop Frontier EGGROLL Regret-RSI + Live VRAM Editing (dedicated 115K GPU KV)
+#      - Slot 0: OMP live session (500K / 512,000-tok slice of 1M unified Q4_0 system-RAM KV)
+#      - Slot 1: In-OMP Every-Turn Neuron-Surgical EGGROLL RSI (500K slice of 1M unified KV)
 #   3) Seeds live weight snapshot and launches BOTH omp and the pure-Rust RSI Mission Control
 #      Dashboard inside ONE unified SSH-capable split-pane terminal window (via tmux 3.8 using
 #      TMUX_TMPDIR=runs/tmp, mouse + F2 pane switch + F3 zoom; auto-switches side-by-side vs
@@ -123,9 +123,10 @@ fi
 touch "$live_dir/live_events.jsonl" "$live_dir/live_thought.stream" "$live_dir/regret_ledger.jsonl"
 
 # 0. Guarantee the live disk-mirror GGUF reflects the newest accepted delta on disk
-#    (flushes any un-mirrored accepted_gen*.rsidelta left by an interrupted async mirror!)
-target_ctx="${INKBLOT_OMP_CTX:-230400}"
+#    (flushes any un-mirrored accepted_slot/gen*.rsidelta left by an interrupted async mirror!)
+target_ctx="${INKBLOT_OMP_CTX:-1024000}"
 target_slot_ctx=$(( target_ctx / 2 ))
+kv_mode="${INKBLOT_KV_MODE:-unified-ram}"
 sync_stamp="$live_dir/server_synced_mtime.stamp"
 boot_stamp="$live_dir/server_boot.stamp"
 
@@ -138,7 +139,7 @@ if [[ "$model" == "$live_mirror" ]]; then
     if (( dm > mirror_mtime + 1 )); then
       pending_deltas+=("$dfile")
     fi
-  done < <(ls -1v "$live_dir"/accepted_gen*.rsidelta 2>/dev/null || true)
+  done < <(ls -1tr "$live_dir"/accepted_slot_*.rsidelta "$live_dir"/accepted_gen*.rsidelta 2>/dev/null || true)
   if (( ${#pending_deltas[@]} > 0 )); then
     echo "[omp-rsi-llama] Flushing ${#pending_deltas[@]} pending RSIDLT01 delta(s) into newest live GGUF..." >&2
     for dfile in "${pending_deltas[@]}"; do
@@ -165,12 +166,14 @@ else
 
   if [[ "${RSI_FORCE_RELOAD:-0}" == "1" ]]; then
     reload_reason="RSI_FORCE_RELOAD=1"
-  elif (( cur_slot_ctx > 0 && cur_slot_ctx != target_slot_ctx )); then
-    reload_reason="slot n_ctx mismatch (running=${cur_slot_ctx}, wanted=${target_slot_ctx})"
+  elif (( cur_slot_ctx > 0 && cur_slot_ctx != target_slot_ctx && cur_slot_ctx != target_ctx )); then
+    reload_reason="slot n_ctx mismatch (running=${cur_slot_ctx}, wanted=${target_slot_ctx}/${target_ctx})"
   elif [[ -n "$cur_srv_pid" && -r "/proc/${cur_srv_pid}/cmdline" ]]; then
     cmd_str="$(tr '\0' ' ' < "/proc/${cur_srv_pid}/cmdline" 2>/dev/null || true)"
     if [[ "$cmd_str" != *"$model"* && "$cmd_str" != *"$cur_model_real"* ]]; then
       reload_reason="running server loaded different model path"
+    elif [[ "$kv_mode" == "unified-ram" && ( "$cmd_str" != *"--kv-unified"* || "$cmd_str" != *"--no-kv-offload"* ) ]]; then
+      reload_reason="KV mode changed to 1M unified system-RAM KV"
     fi
     if [[ -z "$reload_reason" && -f "$boot_stamp" ]]; then
       boot_bin_m="$(awk -F= '$1=="bin_mtime"{print $2}' "$boot_stamp" 2>/dev/null || echo 0)"
@@ -214,7 +217,7 @@ fi
 if (( need_server_start == 1 )); then
   model_mtime_now="$(stat -c %Y "$(readlink -f "$model")" 2>/dev/null || echo 0)"
   model_ts_human="$(date -d "@${model_mtime_now}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$model_mtime_now")"
-  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x115K = ${target_ctx} Q4_0 KV, 8 cores, mmap=0)..." >&2
+  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x500K = ${target_ctx} unified RAM Q4_0 KV, 8 cores, mmap=0)..." >&2
   echo "[omp-rsi-llama] Loading newest model: $(basename "$model") (mtime ${model_ts_human})" >&2
   exec 9>"$root/runs/llama-start.lock"
   flock 9
@@ -224,12 +227,20 @@ if (( need_server_start == 1 )); then
     moe_ot=()
     if [[ -n "${INKBLOT_OMP_OT:-}" ]]; then
       moe_ot=(--override-tensor "$INKBLOT_OMP_OT")
-    elif (( free_mib < 18500 && free_mib >= 16500 )); then
+    elif (( free_mib < 17500 && free_mib >= 15500 )); then
       moe_ot=(--override-tensor 'blk\.(0|23)\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 16500 && free_mib >= 14500 )); then
+    elif (( free_mib < 15500 && free_mib >= 13500 )); then
       moe_ot=(--override-tensor 'blk\.([0-3]|2[0-3])\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 14500 )); then
+    elif (( free_mib < 13500 )); then
       moe_ot=(--override-tensor 'blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU')
+    fi
+    kv_flags=(--kv-unified --no-kv-offload)
+    default_batch=256
+    default_ubatch=32
+    if [[ "$kv_mode" == "gpu" ]]; then
+      kv_flags=(--no-kv-unified)
+      default_batch=512
+      default_ubatch=128
     fi
     setsid nohup "$server" \
       --model "$model" \
@@ -240,11 +251,11 @@ if (( need_server_start == 1 )); then
       --load-mode none \
       --ctx-size "${target_ctx}" \
       --parallel 2 \
-      --no-kv-unified \
+      "${kv_flags[@]}" \
       --cache-type-k q4_0 --cache-type-v q4_0 \
       --flash-attn on \
-      --batch-size "${INKBLOT_OMP_BATCH:-512}" \
-      --ubatch-size "${INKBLOT_OMP_UBATCH:-128}" \
+      --batch-size "${INKBLOT_OMP_BATCH:-$default_batch}" \
+      --ubatch-size "${INKBLOT_OMP_UBATCH:-$default_ubatch}" \
       --threads "${INKBLOT_OMP_THREADS:-8}" \
       --threads-batch "${INKBLOT_OMP_THREADS:-8}" \
       --slots --slot-save-path "$slot_dir" \
@@ -368,7 +379,7 @@ if (( skip_delay == 0 )); then
     sleep 1
   done
   if (( delay_s > 0 )); then
-    echo "[omp-rsi-llama] Single-model 2x115K (230K total) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
+    echo "[omp-rsi-llama] Single-model 2x500K (1M unified RAM) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
     sleep "$delay_s"
   fi
 fi

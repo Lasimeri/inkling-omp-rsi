@@ -43,9 +43,14 @@ const EGGROLL_RANK = Number(process.env.RSI_EGGROLL_RANK || "4");
 const EGGROLL_BETA = Number(process.env.RSI_EGGROLL_BETA || "0.65");
 const KL_ANCHOR_COEF = Number(process.env.RSI_KL_COEF || "0.04");
 const SURPRISE_ALPHA = Number(process.env.RSI_SURPRISE_ALPHA || "0.45");
+const EWC_SCALE = Number(process.env.RSI_EWC_SCALE || "0.22");
+const MAX_CUM_REL = Number(process.env.RSI_MAX_CUM_REL || "0.30");
+const EVERY_TURN_RSI = process.env.RSI_EVERY_TURN !== "0";
+const JEVBASE_URL = process.env.JEVBASE_URL || "http://127.0.0.1:8097";
+const JEVBASE_ENABLED = process.env.RSI_USE_JEV !== "0";
 const ZO_EPS = Number(process.env.RSI_ZO_EPS || "0.012");
-const ZO_LR = Number(process.env.RSI_ZO_LR || "0.024");
-const MAX_REL = 0.05;
+const ZO_LR = Number(process.env.RSI_ZO_LR || "0.026");
+const MAX_REL = 0.06;
 
 const T0 = Date.now();
 let turnCounter = 0;
@@ -54,6 +59,8 @@ let editTensorsN = 300;
 let lastPrompt = "";
 let lastAssistantThinking = "";
 let lastAssistantAnswer = "";
+let lastCommitTurnSeq = -1;
+let lrCooldownTurns = 0;
 let trainingInFlight = false;
 const seenToolCallIds = new Set<string>();
 let diskMirrorQueue: Promise<void> = Promise.resolve();
@@ -475,15 +482,119 @@ interface FrontierGroup {
   weight: number; // proportional to regret magnitude rho!
 }
 
-async function evalMultiRegretLoss(groups: FrontierGroup[]): Promise<number | null> {
+interface JevDecision {
+  ok: boolean;
+  severityRho: number;      // calibrated [0.40 .. 1.90]
+  subspace: "router_loop" | "core_reasoning" | "polish_sparse";
+  degeneracyProb: number;   // calibrated P(degenerate/collapsed)
+  latencyMs: number;
+}
+
+// Optional zero-VRAM CPU System-One Controller via local `jevbase serve` (127.0.0.1:8097/v1/systemone).
+// Fails open cleanly in <200ms if jevbase is stopped; Inkblot still produces 100% of training trajectories!
+async function queryJevController(stateText: string, isFailure: boolean): Promise<JevDecision | null> {
+  if (!JEVBASE_ENABLED) return null;
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const resp = await fetch(`${JEVBASE_URL}/v1/systemone`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "jev-latest",
+        state: stateText.slice(0, 1400),
+        questions: {
+          severity: {
+            type: "score",
+            instructions: "Rate how severe the mistake or improvement opportunity in this agent turn is.",
+            criteria: [
+              "clean optimal turn with minor polish only",
+              "mild verbosity or slightly suboptimal tool path",
+              "moderate code, logic, or tool argument error",
+              "major tool failure, policy block, or broken fix",
+              "critical repeated failure or severe hallucination",
+            ],
+          },
+          subspace: {
+            type: "choice",
+            instructions: "Which neural weight subspace should be surgically updated for this turn?",
+            criteria: {
+              router_loop: "tool selection, policy compliance, or routing decision",
+              core_reasoning: "code logic, math, compiler error, or multi-step reasoning",
+              polish_sparse: "minor conciseness and ease-of-use polish on a clean turn",
+            },
+          },
+          degenerate: {
+            type: "noul",
+            instructions: "Is the assistant output trapped in a repetition loop, gibberish, or broken collapse?",
+          },
+        },
+      }),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const data: any = await resp.json();
+    const ans = data?.answers || data?.results || data;
+    const sevVal = Number(ans?.severity?.value ?? ans?.severity?.expected ?? (isFailure ? 3.5 : 1.5));
+    const subChoice = String(ans?.subspace?.value ?? ans?.subspace?.choice ?? (isFailure ? "core_reasoning" : "polish_sparse"));
+    const degProb = Number(ans?.degenerate?.probability ?? ans?.degenerate?.p_yes ?? (ans?.degenerate?.value === true ? 0.9 : 0.05));
+    const subspace: "router_loop" | "core_reasoning" | "polish_sparse" =
+      subChoice === "router_loop" || subChoice === "core_reasoning" || subChoice === "polish_sparse"
+        ? subChoice
+        : (isFailure ? "core_reasoning" : "polish_sparse");
+    const severityRho = Math.max(0.40, Math.min(1.90, 0.25 + sevVal * 0.32));
+    return { ok: true, severityRho, subspace, degeneracyProb: degProb, latencyMs: Date.now() - t0 };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function detectOutputDegeneracy(text: string): string | null {
+  const clean = text.trim();
+  if (clean.length < 120) return null;
+  // 1. Check extreme single-char run (e.g. 40+ repeated characters)
+  if (/(.)\1{39,}/.test(clean)) return "char_run_collapse";
+  // 2. Check 4-gram repetition ratio
+  const words = clean.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 28) {
+    const seen = new Set<string>();
+    let dups = 0;
+    const total = words.length - 3;
+    for (let i = 0; i < total; i++) {
+      const g = `${words[i]} ${words[i + 1]} ${words[i + 2]} ${words[i + 3]}`;
+      if (seen.has(g)) dups++;
+      else seen.add(g);
+    }
+    if (dups / Math.max(1, total) > 0.48) {
+      return `ngram_loop_${Math.round((dups / total) * 100)}pct`;
+    }
+  }
+  return null;
+}
+
+interface LossEvalResult {
+  loss: number;
+  meanEntropy: number;
+}
+
+async function evalMultiRegretLoss(groups: FrontierGroup[]): Promise<LossEvalResult | null> {
   let total = 0;
   let wSum = 0;
+  let entSum = 0;
+  let entN = 0;
   for (const grp of groups) {
     const curLps: number[] = [];
     for (const it of grp.items) {
       const sc = await scoreTrajectory(it.tokens, it.promptLen);
       if (sc === null) return null;
       curLps.push(sc.effLp);
+      if (it.rmft) {
+        entSum += sc.entropy;
+        entN++;
+      }
     }
     let gspo = 0;
     let rmft = 0;
@@ -513,7 +624,8 @@ async function evalMultiRegretLoss(groups: FrontierGroup[]): Promise<number | nu
     total += grp.weight * (gspo + 0.35 * repo + rmftTerm + klTerm);
     wSum += grp.weight;
   }
-  return wSum > 0 ? total / wSum : null;
+  if (wSum <= 0) return null;
+  return { loss: total / wSum, meanEntropy: entN > 0 ? entSum / entN : 1.0 };
 }
 
 async function buildRegretContrastGroup(opts: {
@@ -586,7 +698,9 @@ async function runRegretDrivenWeightUpdate(opts: {
   verifiedSolution: string;
   verificationEvidence: string;
   targetRegret?: RegretEntry;
-  fastHookMode?: boolean; // keeps turn_end/agent_end hooks strictly under OMP's 30s handler cap!
+  fastHookMode?: boolean;
+  turnMode?: "regret" | "clean_turn"; // EVERY turn in OMP trains: regret-surgery OR clean-turn self-play!
+  jevDecision?: JevDecision | null;
 }): Promise<{
   ok: boolean;
   committed: boolean;
@@ -598,20 +712,42 @@ async function runRegretDrivenWeightUpdate(opts: {
   lossAfter: number;
   meanRelPct: number;
   maxRelPct: number;
+  activeNeurons: number;
+  modifiedWeights: number;
   expertHash: string;
   summary: string;
 }> {
   turnCounter++;
   const tseq = turnCounter;
-  const regretRho = opts.targetRegret ? opts.targetRegret.regretScore : 1.0;
+  const isCleanTurn = opts.turnMode === "clean_turn";
+  const jev = opts.jevDecision || null;
+  const baseRho = opts.targetRegret ? opts.targetRegret.regretScore : (isCleanTurn ? 0.50 : 1.0);
+  const regretRho = jev ? Math.round(((baseRho + jev.severityRho) * 0.5) * 1000) / 1000 : baseRho;
   const fastMode = Boolean(opts.fastHookMode);
   const startMs = Date.now();
   const lockTtlMs = fastMode ? 24500 : 90000;
-  const zoBudgetMs = fastMode ? 18500 : 120000;
-  const loopMaxTok = fastMode ? 104 : 512;
-  const synthMaxTok = fastMode ? 136 : 640;
+  const zoBudgetMs = fastMode ? (isCleanTurn ? 15500 : 19500) : 120000;
+  const loopMaxTok = fastMode ? 96 : 512;
+  const synthMaxTok = fastMode ? 128 : 640;
   const zoStepsRun = fastMode ? 1 : ZO_STEPS;
-  const popK = fastMode ? 3 : ZO_POP_K;
+  const popK = isCleanTurn ? 2 : (fastMode ? 3 : ZO_POP_K);
+
+  // Surgical architecture & neuron targeting (guided by CPU Jev System-One controller when online!)
+  const sigLow = (opts.targetRegret?.signature || opts.source || "").toLowerCase();
+  const isPolicyOrRouting = jev
+    ? jev.subspace === "router_loop"
+    : (sigLow.includes("policy") || sigLow.includes("blocked") || sigLow.includes("tool"));
+  const targetGroups = isCleanTurn
+    ? (jev && jev.subspace === "router_loop" ? ["router", "loop"] : ["loop", "router", "res"])
+    : (isPolicyOrRouting ? ["router", "loop"] : ["all"]);
+  const layerMin = isCleanTurn ? 6 : (isPolicyOrRouting ? 4 : 6);
+  const layerMax = isCleanTurn ? 23 : (isPolicyOrRouting ? 21 : 23);
+  const neuronTopK = isCleanTurn ? 0.16 : (isPolicyOrRouting ? 0.25 : 0.22);
+  const weightTopK = isCleanTurn ? 0.30 : (isPolicyOrRouting ? 0.40 : 0.35);
+  const stepMaxRel = isCleanTurn ? 0.030 : MAX_REL;
+  const ewcUse = isCleanTurn ? EWC_SCALE * 1.35 : EWC_SCALE;
+  const lrMult = (lrCooldownTurns > 0 ? 0.55 : 1.0) * (isCleanTurn ? 0.72 : 1.0);
+  if (lrCooldownTurns > 0) lrCooldownTurns--;
 
   // 1. Acquire server-side Slot-0 synchrony lock BEFORE reasoning/ZO so OMP Turn N+1
   //    or background memory_summary CANNOT race Slot 1 or trigger {busy:true} aborts!
@@ -620,6 +756,7 @@ async function runRegretDrivenWeightUpdate(opts: {
     return {
       ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
       regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+      activeNeurons: 0, modifiedWeights: 0,
       expertHash: "", summary: "llama-server :8200 /rsi unreachable",
     };
   }
@@ -630,15 +767,19 @@ async function runRegretDrivenWeightUpdate(opts: {
   let replayCount = 0;
   let initLoss = 0;
   let curLoss = 0;
+  let curEntropy = 1.0;
   let mrel = 0;
   let mxrel = 0;
+  let activeNeurons = 0;
+  let totalNeurons = 0;
+  let modifiedWeights = 0;
+  let totalWeights = 36074496;
   let expertHash = "";
   let exitReason = "done";
 
   try {
-    // Wait cleanly for any already in-flight Slot-0 task to finish (new Slot-0 tasks are locked out!)
     if (lockRes.slot0_busy) {
-      await waitForSlot0Idle(fastMode ? 6000 : 20000);
+      await waitForSlot0Idle(fastMode ? 5500 : 20000);
     }
 
     const st = await postJson("/rsi", { op: "status", scope: SCOPE }, 15000);
@@ -647,6 +788,7 @@ async function runRegretDrivenWeightUpdate(opts: {
       return {
         ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
         regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+        activeNeurons: 0, modifiedWeights: 0,
         expertHash: "", summary: "llama-server :8200 /rsi status failed",
       };
     }
@@ -661,77 +803,114 @@ async function runRegretDrivenWeightUpdate(opts: {
     emitEvent({
       ev: "turn_start",
       turn_seq: tseq,
+      mode: isCleanTurn ? "clean_turn" : "regret",
       n_kv: Number(st.slot0_n_tokens || 0),
       n_gen: opts.verifiedSolution.length,
       think_b: opts.failedAttempt.length,
-      mistake: 1,
-      mistake_reason: `[REGRET rho=${regretRho.toFixed(2)} | ${opts.source}] ${opts.verificationEvidence.slice(0, 100)}`,
+      mistake: isCleanTurn ? 0 : 1,
+      mistake_reason: isCleanTurn
+        ? `[CLEAN-TURN SELF-PLAY | ${opts.source}] Refining & consolidating exact neurons`
+        : `[REGRET rho=${regretRho.toFixed(2)} | ${opts.source}] ${opts.verificationEvidence.slice(0, 100)}`,
     });
 
-    // 3-Loop Immediate Failure Reasoning on Slot 1 (100% exclusive GPU speed under rsi_lock!):
-    const l1Prompt =
-      `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
-      `<|message_user|><|content_text|>IMMEDIATE FAILURE AUDIT (LOOP 1/3, REGRET rho=${regretRho.toFixed(2)}).\n` +
-      `Your tool call just FAILED inside OMP. Diagnose the EXACT reason you did not do it right the first time.\n` +
-      `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
-      `[Failed Attempt & Exact Error]\n${opts.failedAttempt.slice(0, 750)}\n\n` +
-      `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
+    let effectiveSynth = "";
+    if (isCleanTurn) {
+      // EVERY-TURN CLEAN MODE: Fast 1-loop Self-Play Critique & Sharper Ideal Distillation (~1.5s @ 90 tok/s!)
+      const refinePrompt =
+        `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+        `<|message_user|><|content_text|>EVERY-TURN SELF-PLAY REFINEMENT (EASE-OF-USE & PRECISION DISTILLATION).\n` +
+        `Review your just-completed clean OMP turn. Produce an EVEN SHARPER, more concise, zero-wasted-step ideal reasoning and response that maximizes user ease of use.\n` +
+        `[User Goal]\n${opts.taskGoal.slice(0, 480)}\n\n` +
+        `[Your Original Turn]\n${opts.failedAttempt.slice(0, 620)}\n\n` +
+        `[Tool/Outcome Context]\n${opts.verificationEvidence.slice(0, 320)}\n\n` +
+        `Output the tighter, higher-signal ideal reasoning rule + response directly.<|end_message|>`;
+      thoughtStart(
+        `EVERY-TURN RSI #${tseq} SELF-PLAY REFINEMENT [CLEAN | Slot0 ${st.slot0_n_tokens || 0}/500K tok]`,
+        opts.taskGoal.slice(0, 300)
+      );
+      const r1 = await generateSlot1(refinePrompt, synthMaxTok, 0.30, 42 + tseq * 1009);
+      thoughtVerdict(`CLEAN-TURN REFINEMENT DONE | ${r1.nTok} tok @ ${r1.tokS.toFixed(1)} tok/s`);
+      emitEvent({
+        ev: "rollout", gen: tseq - 1, regime: "CLEAN-SP", id: `cln_t${tseq}`, s: 2,
+        win: 1, comp: 1, rep: 0, tok: r1.nTok, tok_s: r1.tokS, pred: "CLEAN-REFINE", gold: "EASE-OF-USE", lp: 0,
+      });
+      if (r1.nTok < 4 || detectOutputDegeneracy(r1.text)) {
+        exitReason = "clean_rollout_degenerate";
+        await dumpWeights(`CLEAN_SKIP_DEGEN_GEN_${committedGens}`, tseq);
+        return {
+          ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
+          regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+          activeNeurons: 0, modifiedWeights: 0,
+          expertHash, summary: "Skipped clean-turn update (degenerate/empty refinement rollout)",
+        };
+      }
+      effectiveSynth = r1.text;
+    } else {
+      // FAILURE / REGRET MODE: Full 3-Loop Immediate Failure Reasoning on Slot 1
+      const l1Prompt =
+        `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+        `<|message_user|><|content_text|>IMMEDIATE FAILURE AUDIT (LOOP 1/3, REGRET rho=${regretRho.toFixed(2)}).\n` +
+        `Your tool call just FAILED inside OMP. Diagnose the EXACT reason you did not do it right the first time.\n` +
+        `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
+        `[Failed Attempt & Exact Error]\n${opts.failedAttempt.slice(0, 750)}\n\n` +
+        `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
 
-    thoughtStart(
-      `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/115K tok]`,
-      opts.failedAttempt.slice(0, 320)
-    );
-    const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
-    thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
-    emitEvent({
-      ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
-      win: 1, comp: 1, rep: 0, tok: l1.nTok, tok_s: l1.tokS, pred: "LOOP1-AUDIT", gold: "REGRET-FIX", lp: 0,
-    });
+      thoughtStart(
+        `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/500K tok]`,
+        opts.failedAttempt.slice(0, 320)
+      );
+      const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
+      thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
+      emitEvent({
+        ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
+        win: 1, comp: 1, rep: 0, tok: l1.nTok, tok_s: l1.tokS, pred: "LOOP1-AUDIT", gold: "REGRET-FIX", lp: 0,
+      });
 
-    thoughtStart(
-      `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
-      opts.failedAttempt.slice(0, 320)
-    );
-    const l2 = await generateSlot1(l1Prompt, loopMaxTok, 0.72, 42 + tseq * 1009 + 1);
-    thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
-    emitEvent({
-      ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
-      win: 1, comp: 1, rep: 0, tok: l2.nTok, tok_s: l2.tokS, pred: "LOOP2-ALT", gold: "REGRET-FIX", lp: 0,
-    });
+      thoughtStart(
+        `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
+        opts.failedAttempt.slice(0, 320)
+      );
+      const l2 = await generateSlot1(l1Prompt, loopMaxTok, 0.72, 42 + tseq * 1009 + 1);
+      thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
+      emitEvent({
+        ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
+        win: 1, comp: 1, rep: 0, tok: l2.nTok, tok_s: l2.tokS, pred: "LOOP2-ALT", gold: "REGRET-FIX", lp: 0,
+      });
 
-    thoughtStart(
-      `REGRET-RSI #${tseq} LOOP 3/3 REGRET SYNTHESIS (TRAINING) [rho=${regretRho.toFixed(2)}]`,
-      `Synthesizing exact first-try rule from Loop 1 + Loop 2 to eliminate this failure.`
-    );
-    const synthPrompt =
-      `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
-      `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
-      `Combine Loop 1 and Loop 2 below into ONE concise, strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
-      `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
-      `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
-      `[Loop 1 Diagnosis]\n${l1.text.slice(0, 550)}\n\n` +
-      `[Loop 2 Counterfactual]\n${l2.text.slice(0, 550)}\n\n` +
-      `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 350)}\n\n` : ""}` +
-      `Output concisely: (1) Why first try failed, (2) Exact first-try rule, (3) Exact corrected action.<|end_message|>`;
+      thoughtStart(
+        `REGRET-RSI #${tseq} LOOP 3/3 REGRET SYNTHESIS (TRAINING) [rho=${regretRho.toFixed(2)}]`,
+        `Synthesizing exact first-try rule from Loop 1 + Loop 2 to eliminate this failure.`
+      );
+      const synthPrompt =
+        `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+        `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
+        `Combine Loop 1 and Loop 2 below into ONE concise, strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
+        `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
+        `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
+        `[Loop 1 Diagnosis]\n${l1.text.slice(0, 550)}\n\n` +
+        `[Loop 2 Counterfactual]\n${l2.text.slice(0, 550)}\n\n` +
+        `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 350)}\n\n` : ""}` +
+        `Output concisely: (1) Why first try failed, (2) Exact first-try rule, (3) Exact corrected action.<|end_message|>`;
 
-    const synth = await generateSlot1(synthPrompt, synthMaxTok, 0.25, 42 + tseq * 1009 + 2);
-    thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
-    emitEvent({
-      ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
-      win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "LOOP3-SYNTH", gold: "REGRET-FIX", lp: 0,
-    });
+      const synth = await generateSlot1(synthPrompt, synthMaxTok, 0.25, 42 + tseq * 1009 + 2);
+      thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
+      emitEvent({
+        ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
+        win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "LOOP3-SYNTH", gold: "REGRET-FIX", lp: 0,
+      });
 
-    const effectiveSynth = synth.nTok >= 4 ? synth.text : (l1.nTok >= 4 ? l1.text : l2.text);
+      effectiveSynth = synth.nTok >= 4 ? synth.text : (l1.nTok >= 4 ? l1.text : l2.text);
+    }
+
     const distilledRule = effectiveSynth
       .replace(/<\|[^|>]+\|>/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 750);
 
-    // Ensure Slot 0 is 100% idle before scoring/weight perturbation
     await waitForSlot0Idle(fastMode ? 4000 : 15000);
 
-    // Build primary regret group + up to 2 recent resolved regret replay anchors (prevents forgetting!)
+    // Build primary contrast group + prioritized replay anchor(s) to prevent catastrophic forgetting!
     const groups: FrontierGroup[] = [];
     const primaryGrp = await buildRegretContrastGroup({
       taskGoal: opts.taskGoal,
@@ -747,23 +926,25 @@ async function runRegretDrivenWeightUpdate(opts: {
       return {
         ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
         regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
-        expertHash, summary: "Failed building primary regret contrast group",
+        activeNeurons: 0, modifiedWeights: 0,
+        expertHash, summary: "Failed building primary contrast group",
       };
     }
     groups.push(primaryGrp);
 
-    const replayCandidates = fastMode
-      ? []
-      : regretLedger
-          .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
-          .slice(-2);
+    // Prioritized replay: weight by rho / (1 + masteryCount) so unmastered high-regret lessons stay pinned!
+    const maxReplay = fastMode ? ((Date.now() - startMs < 6000) ? 1 : 0) : 2;
+    const replayCandidates = regretLedger
+      .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
+      .sort((a, b) => (b.regretScore / (1 + (b.masteryCount || 0))) - (a.regretScore / (1 + (a.masteryCount || 0))))
+      .slice(0, maxReplay);
     for (const rep of replayCandidates) {
       const rGrp = await buildRegretContrastGroup({
         taskGoal: rep.taskGoal,
         failedAttempt: `${rep.errorOutput}\n${rep.mistakeTrace}`,
         verifiedSolution: rep.verifiedSolution || "",
         verificationEvidence: rep.verificationEvidence || "prior verified regret fix",
-        regretRho: Math.max(0.5, rep.regretScore * 0.6),
+        regretRho: Math.max(0.45, rep.regretScore * 0.55),
       });
       if (rGrp) {
         groups.push(rGrp);
@@ -771,161 +952,272 @@ async function runRegretDrivenWeightUpdate(opts: {
       }
     }
 
-    emitEvent({ ev: "judge", turn_seq: tseq, verdict: 3, l3_win: 1, vs_omp: 1, mistake: 1 });
+    emitEvent({ ev: "judge", turn_seq: tseq, verdict: 3, l3_win: 1, vs_omp: 1, mistake: isCleanTurn ? 0 : 1 });
 
-    // Frontier Variance-Reduced Antithetic EGGROLL (rank-4) Population ZO + Per-Tensor Momentum
-    // + Surprise-Weighted Credit Assignment + Reference KL Anchor in Live RTX 3090 Ti VRAM!
-    const initL = await evalMultiRegretLoss(groups);
-    if (initL === null) {
+    const initEval = await evalMultiRegretLoss(groups);
+    if (initEval === null) {
       exitReason = "init_loss_failed";
       await dumpWeights(`SYNC_SKIP_EVAL_GEN_${committedGens}`, tseq);
       return {
         ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
         regretRho, replayCount, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+        activeNeurons: 0, modifiedWeights: 0,
         expertHash, summary: "Initial multi-regret loss eval failed",
       };
     }
-    initLoss = initL;
+    initLoss = initEval.loss;
     curLoss = initLoss;
+    curEntropy = initEval.meanEntropy;
     let zoOk = true;
 
     for (let step = 1; step <= zoStepsRun; step++) {
       if (Date.now() - startMs > zoBudgetMs && step > 1) break;
       const prog = (step - 1) / Math.max(1, zoStepsRun);
-      const curLr = ZO_LR * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * prog)));
+      const curLr = ZO_LR * lrMult * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * prog)));
 
       const popDirs: Array<{ seed: number; weight: number }> = [];
       let bestSingleLoss = curLoss;
+      let bestSingleEnt = curEntropy;
       let bestSingleSeed = 0;
       let bestSingleScale = 0;
       let repLPlus = curLoss;
       let repLMinus = curLoss;
       let repGHat = 0;
 
+      // Stage 1: Targeted Rank-4 EGGROLL Probing across targetGroups & layer band [layerMin..layerMax]
       for (let k = 0; k < popK; k++) {
         if (Date.now() - startMs > zoBudgetMs && k > 0) break;
         const seed = 42 * 1337 + tseq * 1009 + step * 97 + k * 7919;
-        const p1 = await postRsiSafe({ op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
-        const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
-        if (lPlus === null) { zoOk = false; break; }
+        const p1 = await postRsiSafe({
+          op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK,
+          use_hot_mask: false, target_groups: targetGroups, layer_min: layerMin, layer_max: layerMax,
+        }, 30000);
+        const ePlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
+        if (ePlus === null) { zoOk = false; break; }
 
-        const p2 = await postRsiSafe({ op: "perturb", eps: -ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
-        const lMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
-        if (lMinus === null) { zoOk = false; break; }
+        const p2 = await postRsiSafe({
+          op: "perturb", eps: -ZO_EPS, seed, rank: EGGROLL_RANK,
+          use_hot_mask: false, target_groups: targetGroups, layer_min: layerMin, layer_max: layerMax,
+        }, 30000);
+        const eMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
+        if (eMinus === null) { zoOk = false; break; }
 
-        const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
+        const gHat = Math.max(-10, Math.min(10, (ePlus.loss - eMinus.loss) / (2 * ZO_EPS)));
         const wDir = (-curLr * gHat) / Math.sqrt(popK);
         popDirs.push({ seed, weight: wDir });
         if (k === 0) {
-          repLPlus = lPlus;
-          repLMinus = lMinus;
+          repLPlus = ePlus.loss;
+          repLMinus = eMinus.loss;
           repGHat = gHat;
         }
-        if (lPlus < bestSingleLoss) {
-          bestSingleLoss = lPlus;
+        if (ePlus.loss < bestSingleLoss && ePlus.meanEntropy >= 0.04 && ePlus.meanEntropy <= 4.8) {
+          bestSingleLoss = ePlus.loss;
+          bestSingleEnt = ePlus.meanEntropy;
           bestSingleSeed = seed;
           bestSingleScale = +ZO_EPS;
         }
-        if (lMinus < bestSingleLoss) {
-          bestSingleLoss = lMinus;
+        if (eMinus.loss < bestSingleLoss && eMinus.meanEntropy >= 0.04 && eMinus.meanEntropy <= 4.8) {
+          bestSingleLoss = eMinus.loss;
+          bestSingleEnt = eMinus.meanEntropy;
           bestSingleSeed = seed;
           bestSingleScale = -ZO_EPS;
         }
       }
       if (!zoOk || popDirs.length === 0) break;
 
-      const pv = await postRsiSafe(
-        { op: "perturb_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
-        30000
-      );
-      const lPop = pv && pv.ok ? await evalMultiRegretLoss(groups) : null;
-      if (lPop === null) { zoOk = false; break; }
+      // Exact Causal Neuron Localization: pin `ep.hot_rows` to Top-K% highest-sensitivity neurons!
+      const loc = await postRsiSafe({
+        op: "localize_neurons",
+        directions: popDirs,
+        rank: EGGROLL_RANK,
+        neuron_top_k: neuronTopK,
+        target_groups: targetGroups,
+        layer_min: layerMin,
+        layer_max: layerMax,
+      }, 30000);
+      const useHotMask = Boolean(loc && loc.ok && Number(loc.hot_neurons || 0) > 0);
+
+      // Stage 2: Surgical Hot-Neuron Refinement Probe (STRICTLY inside localized hot neurons when budget permits!)
+      if (useHotMask && (Date.now() - startMs) < zoBudgetMs - 4500) {
+        const hSeed = 99 * 1337 + tseq * 2017 + step * 131;
+        const hp1 = await postRsiSafe({
+          op: "perturb", eps: +ZO_EPS * 1.15, seed: hSeed, rank: EGGROLL_RANK,
+          use_hot_mask: true, target_groups: targetGroups, layer_min: layerMin, layer_max: layerMax,
+        }, 30000);
+        const hePlus = hp1 && hp1.ok ? await evalMultiRegretLoss(groups) : null;
+        const hp2 = hePlus ? await postRsiSafe({
+          op: "perturb", eps: -ZO_EPS * 1.15, seed: hSeed, rank: EGGROLL_RANK,
+          use_hot_mask: true, target_groups: targetGroups, layer_min: layerMin, layer_max: layerMax,
+        }, 30000) : null;
+        const heMinus = hp2 && hp2.ok ? await evalMultiRegretLoss(groups) : null;
+        if (hePlus && heMinus) {
+          const hgHat = Math.max(-10, Math.min(10, (hePlus.loss - heMinus.loss) / (2 * ZO_EPS * 1.15)));
+          popDirs.push({ seed: hSeed, weight: (-curLr * 1.25 * hgHat) / Math.sqrt(popK + 1) });
+        }
+      }
+
+      // Bold Multi-Scale Line Search (1.0x and bold 1.75x acceleration) with exact neuron+weight sparsification!
+      const scaleCandidates = (Date.now() - startMs) < zoBudgetMs - 3000 ? [1.0, 1.75] : [1.0];
+      let bestPopLoss = curLoss;
+      let bestPopEnt = curEntropy;
+      let bestPopDirs: Array<{ seed: number; weight: number }> | null = null;
+
+      for (const sm of scaleCandidates) {
+        const scaledDirs = popDirs.map((d) => ({ seed: d.seed, weight: d.weight * sm }));
+        const pv = await postRsiSafe({
+          op: "perturb_pop",
+          directions: scaledDirs,
+          rank: EGGROLL_RANK,
+          beta: EGGROLL_BETA,
+          max_rel: stepMaxRel,
+          neuron_top_k: neuronTopK,
+          weight_top_k: weightTopK,
+          ewc_scale: ewcUse,
+          max_cum_rel: MAX_CUM_REL,
+          use_hot_mask: useHotMask,
+          target_groups: targetGroups,
+          layer_min: layerMin,
+          layer_max: layerMax,
+        }, 30000);
+        const ePop = pv && pv.ok ? await evalMultiRegretLoss(groups) : null;
+        if (ePop && ePop.loss < bestPopLoss && ePop.meanEntropy >= 0.04 && ePop.meanEntropy <= 4.8) {
+          bestPopLoss = ePop.loss;
+          bestPopEnt = ePop.meanEntropy;
+          bestPopDirs = scaledDirs;
+        }
+      }
 
       let ap: any = null;
-      if (lPop < curLoss && lPop <= bestSingleLoss) {
-        ap = await postRsiSafe(
-          { op: "apply_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
-          30000
-        );
-        if (ap && ap.ok) curLoss = lPop;
+      if (bestPopDirs && bestPopLoss <= bestSingleLoss) {
+        ap = await postRsiSafe({
+          op: "apply_pop",
+          directions: bestPopDirs,
+          rank: EGGROLL_RANK,
+          beta: EGGROLL_BETA,
+          max_rel: stepMaxRel,
+          neuron_top_k: neuronTopK,
+          weight_top_k: weightTopK,
+          ewc_scale: ewcUse,
+          max_cum_rel: MAX_CUM_REL,
+          use_hot_mask: useHotMask,
+          target_groups: targetGroups,
+          layer_min: layerMin,
+          layer_max: layerMax,
+        }, 30000);
+        if (ap && ap.ok) {
+          curLoss = bestPopLoss;
+          curEntropy = bestPopEnt;
+        }
       } else if (bestSingleLoss < curLoss && bestSingleScale !== 0) {
-        ap = await postRsiSafe(
-          { op: "apply_pop", directions: [{ seed: bestSingleSeed, weight: bestSingleScale }], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
-          30000
-        );
-        if (ap && ap.ok) curLoss = bestSingleLoss;
+        ap = await postRsiSafe({
+          op: "apply_pop",
+          directions: [{ seed: bestSingleSeed, weight: bestSingleScale }],
+          rank: EGGROLL_RANK,
+          beta: 0.0,
+          max_rel: stepMaxRel,
+          neuron_top_k: neuronTopK,
+          weight_top_k: weightTopK,
+          ewc_scale: ewcUse,
+          max_cum_rel: MAX_CUM_REL,
+          use_hot_mask: useHotMask,
+          target_groups: targetGroups,
+          layer_min: layerMin,
+          layer_max: layerMax,
+        }, 30000);
+        if (ap && ap.ok) {
+          curLoss = bestSingleLoss;
+          curEntropy = bestSingleEnt;
+        }
       } else {
-        ap = await postRsiSafe(
-          { op: "apply_pop", directions: [], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
-          30000
-        );
+        ap = await postRsiSafe({
+          op: "apply_pop", directions: [], rank: EGGROLL_RANK, beta: 0.0, max_rel: stepMaxRel,
+        }, 30000);
       }
       if (!ap || !ap.ok) { zoOk = false; break; }
       mrel = Number(ap.mean_rel || mrel);
       mxrel = Number(ap.max_rel || mxrel);
+      activeNeurons = Number(ap.active_neurons || activeNeurons);
+      totalNeurons = Number(ap.total_neurons || totalNeurons);
+      modifiedWeights = Number(ap.modified_weights || modifiedWeights);
+      totalWeights = Number(ap.total_weights || totalWeights);
 
+      const nPct = totalNeurons > 0 ? Math.round((activeNeurons / totalNeurons) * 100) : 100;
+      const wPct = totalWeights > 0 ? ((modifiedWeights / totalWeights) * 100).toFixed(1) : "100";
       emitEvent({
         ev: "zo_step", gen: tseq - 1, step, steps: zoStepsRun,
-        algo: `EGGROLL-r${EGGROLL_RANK}x${popDirs.length}`,
+        algo: `${isCleanTurn ? "SP" : "NS"}-EGGROLL-r${EGGROLL_RANK}x${popDirs.length} [N${nPct}% W${wPct}%]`,
         l_plus: repLPlus, l_minus: repLMinus, g_hat: repGHat, lr: curLr,
-        l_after: curLoss, mean_rel: mrel, max_rel: mxrel,
+        l_after: curLoss, entropy: curEntropy, mean_rel: mrel, max_rel: mxrel,
+        active_neurons: activeNeurons, modified_weights: modifiedWeights,
       });
-      await dumpWeights(`EGGROLL_R${EGGROLL_RANK}_POP${popDirs.length}_S${step}`, tseq);
+      await dumpWeights(`${isCleanTurn ? "CLEAN" : "SURG"}_NEURON_N${nPct}_W${wPct}_S${step}`, tseq);
     }
 
     const aud = await postRsiSafe({ op: "audit" }, 30000);
     const audOk = zoOk && Boolean(aud && aud.ok);
+    const entHealthy = curEntropy >= 0.04 && curEntropy <= 4.8;
     expertHash = String((aud && aud.hash) || expertHash);
-    emitEvent({ ev: "audit", gen: tseq - 1, ok: audOk ? 1 : 0, hash: expertHash });
+    emitEvent({ ev: "audit", gen: tseq - 1, ok: audOk ? 1 : 0, ent_ok: entHealthy ? 1 : 0, entropy: curEntropy, hash: expertHash });
 
     const lossDrop = initLoss - curLoss;
-    const accept = audOk && lossDrop > 5e-4;
+    const minDrop = isCleanTurn ? 4e-4 : 5e-4;
+    const accept = audOk && entHealthy && lossDrop > minDrop;
     emitEvent({
-      ev: "gate_verdict", gen: tseq - 1, accepted: accept ? 1 : 0,
+      ev: "gate_verdict", gen: tseq - 1, mode: isCleanTurn ? "clean_turn" : "regret",
+      accepted: accept ? 1 : 0,
       base_ok: 1, cand_ok: 1, n: 1,
       base_regret: initLoss, cand_regret: curLoss, judge_cb: 1, loss_drop: lossDrop,
+      active_neurons: activeNeurons, modified_weights: modifiedWeights,
     });
 
     if (accept) {
       const nextGen = committedGens + 1;
-      const dp = path.join(LIVE_DIR, `accepted_gen${nextGen}.rsidelta`);
+      // Murphy-proof 8-slot rolling NVMe ring buffer (caps disk usage at ~1.1 GiB forever even after 10,000 gens!)
+      const slotIdx = nextGen % 8;
+      const dp = path.join(LIVE_DIR, `accepted_slot_${slotIdx}.rsidelta`);
       const cresp = await postRsiSafe({ op: "commit", delta_path: dp }, 60000);
       if (cresp && cresp.ok) {
         committed = true;
         committedGens = Number(cresp.committed_gens || nextGen);
-        emitEvent({ ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel });
+        lastCommitTurnSeq = tseq;
+        emitEvent({
+          ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel,
+          active_neurons: activeNeurons, modified_weights: modifiedWeights,
+        });
         enqueueAsyncDiskMirror(committedGens, tseq, dp);
         asyncDiskQueued = true;
         await dumpWeights(`COMMITTED_VRAM+ASYNC_NVME_GEN_${committedGens}`, tseq);
 
-        const savedSol = (distilledRule || opts.verifiedSolution).slice(0, 800);
-        if (opts.targetRegret) {
-          opts.targetRegret.resolved = true;
-          opts.targetRegret.verifiedSolution = savedSol;
-          opts.targetRegret.verificationEvidence = opts.verificationEvidence.slice(0, 450);
-          opts.targetRegret.resolvedGen = committedGens;
-          opts.targetRegret.resolvedAt = Date.now();
-          appendLedger(opts.targetRegret);
-        } else {
-          const resolvedEntry: RegretEntry = {
-            id: `reg_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-            ts: Date.now(),
-            kind: "tool_error",
-            sourceTool: opts.source,
-            signature: detectToolFailureSignature(opts.failedAttempt, opts.source) || "explicit_mistake",
-            taskGoal: opts.taskGoal.slice(0, 500),
-            mistakeTrace: opts.failedAttempt.slice(0, 700),
-            errorOutput: opts.failedAttempt.slice(0, 500),
-            repeatCount: 1,
-            regretScore: regretRho,
-            resolved: true,
-            verifiedSolution: savedSol,
-            verificationEvidence: opts.verificationEvidence.slice(0, 450),
-            resolvedGen: committedGens,
-            resolvedAt: Date.now(),
-          };
-          regretLedger.push(resolvedEntry);
-          appendLedger(resolvedEntry);
+        if (!isCleanTurn) {
+          const savedSol = (distilledRule || opts.verifiedSolution).slice(0, 800);
+          if (opts.targetRegret) {
+            opts.targetRegret.resolved = true;
+            opts.targetRegret.verifiedSolution = savedSol;
+            opts.targetRegret.verificationEvidence = opts.verificationEvidence.slice(0, 450);
+            opts.targetRegret.resolvedGen = committedGens;
+            opts.targetRegret.resolvedAt = Date.now();
+            appendLedger(opts.targetRegret);
+          } else {
+            const resolvedEntry: RegretEntry = {
+              id: `reg_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+              ts: Date.now(),
+              kind: "tool_error",
+              sourceTool: opts.source,
+              signature: detectToolFailureSignature(opts.failedAttempt, opts.source) || "explicit_mistake",
+              taskGoal: opts.taskGoal.slice(0, 500),
+              mistakeTrace: opts.failedAttempt.slice(0, 700),
+              errorOutput: opts.failedAttempt.slice(0, 500),
+              repeatCount: 1,
+              regretScore: regretRho,
+              resolved: true,
+              verifiedSolution: savedSol,
+              verificationEvidence: opts.verificationEvidence.slice(0, 450),
+              resolvedGen: committedGens,
+              resolvedAt: Date.now(),
+            };
+            regretLedger.push(resolvedEntry);
+            appendLedger(resolvedEntry);
+          }
         }
       }
     } else {
@@ -933,17 +1225,19 @@ async function runRegretDrivenWeightUpdate(opts: {
       await dumpWeights(`KEPT_COMMITTED_GEN_${committedGens}`, tseq);
     }
 
+    const wPctSummary = totalWeights > 0 ? ((modifiedWeights / totalWeights) * 100).toFixed(2) : "0";
     const summary = committed
-      ? `REGRET RESOLVED & COMMITTED IN VRAM (gen=${committedGens}, rho=${regretRho.toFixed(2)}, replay=${replayCount}) + NVMe mirror QUEUED ASYNC | ` +
-        `loss ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)} (-${lossDrop.toFixed(4)}) | ` +
-        `${editTensorsN} FP32 tensors (mean ${(mrel * 100).toFixed(3)}%, max ${(mxrel * 100).toFixed(3)}%) | ` +
-        `48 MoE experts LOCKED (0.000% drift, ${expertHash}). Active immediately on your next OMP turn!`
-      : `Kept prior committed gen=${committedGens} (no net regret loss drop: ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)}, audOk=${audOk}).`;
+      ? `${isCleanTurn ? "CLEAN-TURN SELF-PLAY" : "REGRET"} COMMITTED IN VRAM (gen=${committedGens}, rho=${regretRho.toFixed(2)}, replay=${replayCount}) + NVMe mirror QUEUED ASYNC | ` +
+        `loss ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)} (-${lossDrop.toFixed(4)}, H=${curEntropy.toFixed(2)}) | ` +
+        `surgical ${activeNeurons}/${totalNeurons} neurons, ${modifiedWeights} weights (${wPctSummary}%, mean ${(mrel * 100).toFixed(3)}%, max ${(mxrel * 100).toFixed(3)}%) | ` +
+        `48 MoE experts LOCKED (0.000% drift, ${expertHash}).`
+      : `Kept prior committed gen=${committedGens} (loss ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)}, H=${curEntropy.toFixed(2)}, audOk=${audOk}).`;
 
     return {
       ok: true, committed, asyncDiskQueued, gen: committedGens,
       regretRho, replayCount, lossBefore: initLoss, lossAfter: curLoss,
-      meanRelPct: mrel * 100, maxRelPct: mxrel * 100, expertHash, summary,
+      meanRelPct: mrel * 100, maxRelPct: mxrel * 100,
+      activeNeurons, modifiedWeights, expertHash, summary,
     };
   } finally {
     if (!released) {
@@ -953,6 +1247,7 @@ async function runRegretDrivenWeightUpdate(opts: {
       emitEvent({
         ev: "turn_release",
         turn_seq: tseq,
+        mode: isCleanTurn ? "clean_turn" : "regret",
         committed: committed ? 1 : 0,
         reason: exitReason,
         elapsed_ms: Date.now() - startMs,
@@ -970,7 +1265,7 @@ export default function rsiExtension(pi: any) {
       editTensorsN = Number(st.editable_tensors || 300);
       committedGens = Number(st.committed_gens || 0);
       await postJson("/rsi", { op: "set_barrier", enabled: false, timeout_ms: 30000 }, 5000);
-      emitEvent({ ev: "boot", offload: `Frontier EGGROLL-r${EGGROLL_RANK} Regret-RSI 2x115K GPU-KV`, mmap: 0, max_gens: 99, zo_steps: ZO_STEPS });
+      emitEvent({ ev: "boot", offload: `Frontier NS-EGGROLL-r${EGGROLL_RANK} Every-Turn RSI 1M Unified RAM-KV`, mmap: 0, max_gens: 999, zo_steps: ZO_STEPS });
       emitEvent({
         ev: "vault",
         edit_tensors: editTensorsN,
@@ -1057,38 +1352,98 @@ export default function rsiExtension(pi: any) {
     }
   }
 
-  async function triggerImmediateFailureRsi(trigger: string, requireFreshThisTurn: boolean): Promise<void> {
+  async function triggerEveryTurnRsi(trigger: string, requireFreshFailureOnly: boolean): Promise<void> {
     if (trainingInFlight) return;
+
+    // Murphy's Law Canary + Zero-VRAM CPU Jev System-One Controller (127.0.0.1:8097)
+    const combinedOut = `${lastAssistantThinking}\n${lastAssistantAnswer}`.trim();
+    const hasPendingFailure = turnNewRegretIds.length > 0;
+    const jevState = `Goal: ${lastPrompt.slice(0, 350)}\nOutput: ${combinedOut.slice(0, 750)}`;
+    const jev = combinedOut.length >= 24 ? await queryJevController(jevState, hasPendingFailure) : null;
+    if (jev && jev.ok) {
+      emitEvent({
+        ev: "jev_ctrl",
+        subspace: jev.subspace,
+        rho: jev.severityRho,
+        degen_p: Math.round(jev.degeneracyProb * 1000) / 1000,
+        ms: jev.latencyMs,
+      });
+    }
+    const regexDegen = detectOutputDegeneracy(combinedOut);
+    const degenSig = regexDegen || (jev && jev.degeneracyProb >= 0.88 ? `jev_degen_p${Math.round(jev.degeneracyProb * 100)}` : null);
+    if (degenSig && lastCommitTurnSeq === turnCounter && turnCounter > 0) {
+      const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
+      if (rb && rb.ok) {
+        committedGens = Number(rb.committed_gens || committedGens);
+        lrCooldownTurns = 3;
+        emitEvent({ ev: "canary_rollback", sig: degenSig, gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
+        await dumpWeights(`CANARY_ROLLBACK_GEN_${committedGens}`, turnCounter);
+        const reg = recordRegret({
+          kind: "tool_error",
+          sourceTool: "self_canary",
+          signature: degenSig,
+          taskGoal: lastPrompt || "Avoid repetition/degeneracy collapse",
+          mistakeTrace: combinedOut.slice(0, 600),
+          errorOutput: `Canary detected output degeneracy (${degenSig}); auto-rolled back 1 gen.`,
+        });
+        turnNewRegretIds.push(reg.id);
+      }
+    }
+
     let target: RegretEntry | undefined;
     if (turnNewRegretIds.length > 0) {
-      // ALWAYS prioritize the freshest failure that JUST occurred on this turn!
       for (let i = turnNewRegretIds.length - 1; i >= 0; i--) {
         const cand = regretLedger.find((r) => r.id === turnNewRegretIds[i] && !r.resolved);
         if (cand) { target = cand; break; }
       }
       turnNewRegretIds = [];
-    } else if (!requireFreshThisTurn) {
+    } else if (!requireFreshFailureOnly) {
       const openRegrets = regretLedger.filter((r) => !r.resolved && (r.attempts || 0) < 2);
       target = [...openRegrets].sort((a, b) => b.ts - a.ts || b.regretScore - a.regretScore)[0];
     }
-    if (!target) return;
 
     const latestPass = passedThisRun.length > 0 ? passedThisRun[passedThisRun.length - 1] : null;
-    trainingInFlight = true;
-    try {
-      await runRegretDrivenWeightUpdate({
-        source: trigger,
-        taskGoal: target.taskGoal || lastPrompt || "Eliminate first-try tool failure",
-        failedAttempt: `${target.errorOutput}\n${target.mistakeTrace}`,
-        verifiedSolution: latestPass
-          ? `${latestPass.answer || lastAssistantAnswer}\n[Recovery tool: ${latestPass.summary.slice(0, 260)}]`
-          : `Avoid '${target.signature}' in ${target.sourceTool}; follow the exact error/policy guidance on the FIRST try.`,
-        verificationEvidence: `Immediate failure interception (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}): ${target.errorOutput.slice(0, 240)}`,
-        targetRegret: target,
-        fastHookMode: true,
-      });
-    } finally {
-      trainingInFlight = false;
+    if (target) {
+      trainingInFlight = true;
+      try {
+        await runRegretDrivenWeightUpdate({
+          source: trigger,
+          taskGoal: target.taskGoal || lastPrompt || "Eliminate first-try tool failure",
+          failedAttempt: `${target.errorOutput}\n${target.mistakeTrace}`,
+          verifiedSolution: latestPass
+            ? `${latestPass.answer || lastAssistantAnswer}\n[Recovery tool: ${latestPass.summary.slice(0, 260)}]`
+            : `Avoid '${target.signature}' in ${target.sourceTool}; follow the exact error/policy guidance on the FIRST try.`,
+          verificationEvidence: `Immediate failure interception (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}): ${target.errorOutput.slice(0, 240)}`,
+          targetRegret: target,
+          fastHookMode: true,
+          turnMode: "regret",
+          jevDecision: jev,
+        });
+      } finally {
+        trainingInFlight = false;
+      }
+      return;
+    }
+
+    // EVERY-TURN RSI: even on clean passing turns, run ultra-surgical self-play refinement + replay consolidation!
+    if (requireFreshFailureOnly && EVERY_TURN_RSI && combinedOut.length >= 24 && lastPrompt.length >= 4) {
+      trainingInFlight = true;
+      try {
+        await runRegretDrivenWeightUpdate({
+          source: "EVERY-TURN-SELF-PLAY",
+          taskGoal: lastPrompt,
+          failedAttempt: combinedOut.slice(0, 700),
+          verifiedSolution: combinedOut.slice(0, 700),
+          verificationEvidence: latestPass
+            ? `Clean turn verified via ${latestPass.tool}: ${latestPass.summary.slice(0, 220)}`
+            : `Clean user-facing turn (${combinedOut.length} chars); distilling sharper ease-of-use path.`,
+          fastHookMode: true,
+          turnMode: "clean_turn",
+          jevDecision: jev,
+        });
+      } finally {
+        trainingInFlight = false;
+      }
     }
   }
 
@@ -1154,14 +1509,14 @@ export default function rsiExtension(pi: any) {
         ingestToolOutcome(tr);
       }
     }
-    // IMMEDIATELY take over on Slot 1 RIGHT NOW if THIS turn produced a tool failure / policy block!
-    // Server-side `rsi_lock` defers Slot 0 until Slot 1 completes 3-loop reasoning + EGGROLL + commit!
-    await triggerImmediateFailureRsi("IMMEDIATE-FAILURE-TAKEOVER", true);
+    // EVERY TURN in OMP drives RSI: regret neuron-surgery on failures, self-play polish on clean turns!
+    // Server-side `rsi_lock` defers Slot 0 until Slot 1 completes reasoning + neuron-sparse EGGROLL + commit.
+    await triggerEveryTurnRsi("IMMEDIATE-FAILURE-TAKEOVER", true);
   });
 
   // 4. Final catch-all at agent_end for any remaining unresolved regrets (up to 2 attempts)
   pi.on("agent_end", async () => {
-    await triggerImmediateFailureRsi("AGENT-END-REGRET-TAKEOVER", false);
+    await triggerEveryTurnRsi("AGENT-END-REGRET-TAKEOVER", false);
   });
 
   // 5. Native Tool: `rsi_learn_and_commit` (resolves open regret & updates live VRAM + async NVMe)
@@ -1284,9 +1639,21 @@ export default function rsiExtension(pi: any) {
 
   // 8. Interactive `/rsi` command inside OMP
   pi.registerCommand("rsi", {
-    description: "Inspect or trigger regret-driven in-OMP RSI (status | regrets | train | clear).",
+    description: "Inspect or control every-turn neuron-surgical RSI (status | regrets | train | rollback | clear).",
     async handler(args: string, ctx: any) {
       const sub = (args || "status").trim().toLowerCase();
+      if (sub === "rollback") {
+        const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
+        if (rb && rb.ok) {
+          committedGens = Number(rb.committed_gens || committedGens);
+          emitEvent({ ev: "canary_rollback", sig: "manual_slash", gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
+          await dumpWeights(`MANUAL_ROLLBACK_GEN_${committedGens}`, turnCounter);
+          ctx?.ui?.notify?.(`Rolled back 1 generation in VRAM (now gen=${committedGens}, 48 MoE LOCKED).`, "warning");
+        } else {
+          ctx?.ui?.notify?.("No previous generation snapshot available to roll back.", "info");
+        }
+        return;
+      }
       if (sub === "clear") {
         regretLedger = regretLedger.filter((r) => r.resolved);
         passedThisRun = [];

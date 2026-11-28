@@ -35,15 +35,21 @@ struct server_rsi_engine {
         std::string group;
         double init_norm = 0.0;
         double orig_norm = 0.0;
+        double prev_orig_norm = 0.0;
         std::vector<float> init;
         std::vector<float> orig;
+        std::vector<float> prev_orig;
         std::vector<float> cur;
         std::vector<float> scratch;
         std::vector<float> mom;
+        std::vector<float> fisher;     // diagonal empirical Fisher importance (anti-forgetting EWC)
+        std::vector<uint8_t> hot_rows; // localized exact causal neurons (length ne1)
         int commit_count = 0;
     };
 
     bool bound = false;
+    bool has_prev_snapshot = false;
+    int rollback_count = 0;
     std::string scope = "all";
     std::vector<editable_param> params;
     std::vector<std::pair<std::string, ggml_tensor *>> frozen_experts;
@@ -164,17 +170,35 @@ struct server_rsi_engine {
 
     // EGGROLL structured low-rank outer-product perturbation: dst += (scale / sqrt(rank)) * U @ V^T
     // Matches per-element RMS == |scale| while confining updates to a rank-r structured subspace on 2D matrices.
+    // When row_mask != nullptr, ONLY localized hot neurons (row_mask[row] != 0) are perturbed!
     static void add_eggroll_inplace(
         float * __restrict dst,
         int64_t ne0,
         int64_t ne1,
         float scale,
         uint64_t seed,
-        int rank
+        int rank,
+        const uint8_t * row_mask = nullptr
     ) {
         const size_t n = (size_t)(ne0 * ne1);
         if (rank <= 0 || ne1 <= 1 || ne0 < 16) {
-            add_rademacher_inplace(dst, n, scale, seed);
+            if (!row_mask) {
+                add_rademacher_inplace(dst, n, scale, seed);
+            } else {
+                uint64_t s = seed ? seed : 0x9e3779b97f4a7c15ULL;
+                uint32_t mag_bits = 0;
+                std::memcpy(&mag_bits, &scale, sizeof(float));
+                for (int64_t row = 0; row < ne1; ++row) {
+                    if (!row_mask[row]) continue;
+                    float * __restrict drow = dst + (size_t)row * (size_t)ne0;
+                    for (int64_t c = 0; c < ne0; ) {
+                        uint64_t bits = splitmix64(s);
+                        for (int b = 0; b < 64 && c < ne0; ++b, ++c) {
+                            drow[c] += signed_mag_branchless(mag_bits, bits >> b);
+                        }
+                    }
+                }
+            }
             return;
         }
         const int r = std::min(rank, 16);
@@ -208,6 +232,7 @@ struct server_rsi_engine {
                 u_bits >>= 1;
                 u_avail--;
             }
+            if (row_mask && !row_mask[row]) continue;
             float * __restrict drow = dst + (size_t)row * (size_t)ne0;
             const float * __restrict vp = V.data();
             if (r == 4) {
@@ -308,22 +333,28 @@ struct server_rsi_engine {
         std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", (unsigned long long)expert_hash_orig);
         common_json arr = common_json::array();
         size_t changed = 0;
+        size_t total_neurons = 0, active_neurons = 0, modified_weights = 0;
         double sum_cum = 0.0, max_cum = 0.0;
         double sum_tri = 0.0, max_tri = 0.0;
         for (const auto & ep : params) {
             double c_dsq = 0.0, c_mx = 0.0;
             double t_dsq = 0.0, t_mx = 0.0;
+            size_t t_mod_w = 0;
             for (size_t i = 0; i < ep.ne; ++i) {
                 double cd = (double)ep.cur[i] - (double)ep.init[i];
                 double acd = std::fabs(cd);
                 c_dsq += cd * cd;
                 if (acd > c_mx) c_mx = acd;
+                if (acd > 1e-8) t_mod_w++;
 
                 double td = (double)ep.cur[i] - (double)ep.orig[i];
                 double atd = std::fabs(td);
                 t_dsq += td * td;
                 if (atd > t_mx) t_mx = atd;
             }
+            modified_weights += t_mod_w;
+            total_neurons += (size_t)ep.ne1;
+            for (uint8_t h : ep.hot_rows) if (h) active_neurons++;
             double c_l2 = std::sqrt(c_dsq);
             double c_rel = c_l2 / (ep.init_norm > 0.0 ? ep.init_norm : 1.0);
             double t_rel = std::sqrt(t_dsq) / (ep.orig_norm > 0.0 ? ep.orig_norm : 1.0);
@@ -350,9 +381,14 @@ struct server_rsi_engine {
             {"ok", true},
             {"scope", scope},
             {"committed_gens", committed_gens},
+            {"rollback_count", rollback_count},
+            {"can_rollback", has_prev_snapshot},
             {"editable_tensors", (int64_t)params.size()},
             {"changed_tensors", (int64_t)changed},
             {"total_params", (int64_t)total_elems},
+            {"modified_weights", (int64_t)modified_weights},
+            {"total_neurons", (int64_t)total_neurons},
+            {"active_neurons", (int64_t)active_neurons},
             {"editable_mib", (double)(total_elems * sizeof(float)) / (1024.0 * 1024.0)},
             {"frozen_experts", (int64_t)frozen_experts.size()},
             {"expert_hash", std::string(hbuf)},
@@ -391,11 +427,15 @@ struct server_rsi_engine {
                 double sq = 0.0;
                 for (float v : ep.orig) sq += (double)v * (double)v;
                 ep.orig_norm = std::sqrt(sq) + 1e-12;
+                ep.prev_orig_norm = ep.orig_norm;
                 ep.init_norm = ep.orig_norm;
                 ep.init = ep.orig;
+                ep.prev_orig = ep.orig;
                 ep.cur = ep.orig;
                 ep.scratch.resize(ep.ne);
                 ep.mom.assign(ep.ne, 0.0f);
+                ep.fisher.assign(ep.ne, 0.0f);
+                ep.hot_rows.assign((size_t)ep.ne1, (uint8_t)1);
                 total_elems += ep.ne;
                 params.push_back(std::move(ep));
             }
@@ -421,45 +461,238 @@ struct server_rsi_engine {
         return (uint64_t)(idx + 1) * 0x9e3779b97f4a7c15ULL;
     }
 
-    void perturb(float eps, uint64_t seed, int rank = 4) {
+    static bool tensor_in_filter(
+        const editable_param & ep,
+        const std::vector<std::string> & groups,
+        int layer_min,
+        int layer_max
+    ) {
+        if (ep.layer >= 0 && (ep.layer < layer_min || ep.layer > layer_max)) return false;
+        if (groups.empty()) return true;
+        for (const auto & g : groups) {
+            if (g == "all" || g == ep.group) return true;
+        }
+        return false;
+    }
+
+    void perturb(
+        float eps,
+        uint64_t seed,
+        int rank = 4,
+        bool use_hot_mask = false,
+        const std::vector<std::string> & target_groups = {},
+        int layer_min = 0,
+        int layer_max = 99
+    ) {
         for (size_t idx = 0; idx < params.size(); ++idx) {
             auto & ep = params[idx];
+            if (!tensor_in_filter(ep, target_groups, layer_min, layer_max)) {
+                ggml_backend_tensor_set(ep.tensor, ep.cur.data(), 0, ep.ne * sizeof(float));
+                continue;
+            }
             float scaled_eps = eps * tensor_rms_scale(ep);
             std::memcpy(ep.scratch.data(), ep.cur.data(), ep.ne * sizeof(float));
-            add_eggroll_inplace(ep.scratch.data(), ep.ne0, ep.ne1, scaled_eps, seed ^ tensor_salt(idx), rank);
+            const uint8_t * rmask = (use_hot_mask && ep.hot_rows.size() == (size_t)ep.ne1) ? ep.hot_rows.data() : nullptr;
+            add_eggroll_inplace(ep.scratch.data(), ep.ne0, ep.ne1, scaled_eps, seed ^ tensor_salt(idx), rank, rmask);
             ggml_backend_tensor_set(ep.tensor, ep.scratch.data(), 0, ep.ne * sizeof(float));
         }
     }
 
-    // Apply (or preview without mutating cur/mom) a variance-reduced population of EGGROLL directions with momentum.
-    void step_population(
+    // Stage-1 -> Stage-2 Causal Neuron Localization:
+    // Computes per-row (per-neuron) relative gradient energy from Stage-1 EGGROLL directions and flags
+    // ONLY the top `neuron_top_k` fraction of causally sensitive neurons in `ep.hot_rows`.
+    void localize_neurons(
+        const std::vector<std::pair<uint64_t, float>> & dirs,
+        int rank,
+        float neuron_top_k,
+        const std::vector<std::string> & target_groups,
+        int layer_min,
+        int layer_max,
+        int64_t & hot_neurons_out,
+        int64_t & total_neurons_out,
+        int64_t & hot_tensors_out
+    ) {
+        hot_neurons_out = 0;
+        total_neurons_out = 0;
+        hot_tensors_out = 0;
+        const float k_frac = std::max(0.05f, std::min(1.0f, neuron_top_k));
+        std::vector<float> row_energy;
+        std::vector<float> sorted_e;
+
+        for (size_t idx = 0; idx < params.size(); ++idx) {
+            auto & ep = params[idx];
+            total_neurons_out += ep.ne1;
+            ep.hot_rows.assign((size_t)ep.ne1, (uint8_t)0);
+            if (!tensor_in_filter(ep, target_groups, layer_min, layer_max)) continue;
+
+            const float rms_s = tensor_rms_scale(ep);
+            std::fill(ep.scratch.begin(), ep.scratch.end(), 0.0f);
+            for (const auto & dw : dirs) {
+                if (std::fabs(dw.second) > 1e-12f) {
+                    add_eggroll_inplace(ep.scratch.data(), ep.ne0, ep.ne1, dw.second * rms_s, dw.first ^ tensor_salt(idx), rank, nullptr);
+                }
+            }
+
+            if (ep.ne1 <= 2 || k_frac >= 0.999f) {
+                std::fill(ep.hot_rows.begin(), ep.hot_rows.end(), (uint8_t)1);
+                hot_neurons_out += ep.ne1;
+                hot_tensors_out++;
+                continue;
+            }
+
+            row_energy.resize((size_t)ep.ne1);
+            for (int64_t r = 0; r < ep.ne1; ++r) {
+                const float * grow = ep.scratch.data() + (size_t)r * (size_t)ep.ne0;
+                const float * wrow = ep.cur.data() + (size_t)r * (size_t)ep.ne0;
+                double gsq = 0.0, wsq = 0.0;
+                for (int64_t c = 0; c < ep.ne0; ++c) {
+                    gsq += (double)grow[c] * (double)grow[c];
+                    wsq += (double)wrow[c] * (double)wrow[c];
+                }
+                row_energy[(size_t)r] = (float)(std::sqrt(gsq) / (std::sqrt(wsq) + 1e-5));
+            }
+            sorted_e = row_energy;
+            size_t keep = std::max<size_t>(1, (size_t)std::ceil((double)ep.ne1 * (double)k_frac));
+            size_t nth = (size_t)ep.ne1 - keep;
+            std::nth_element(sorted_e.begin(), sorted_e.begin() + nth, sorted_e.end());
+            float thresh = sorted_e[nth];
+            int64_t kept = 0;
+            for (int64_t r = 0; r < ep.ne1; ++r) {
+                if (row_energy[(size_t)r] >= thresh && kept < (int64_t)keep) {
+                    ep.hot_rows[(size_t)r] = 1;
+                    kept++;
+                }
+            }
+            if (kept > 0) hot_tensors_out++;
+            hot_neurons_out += kept;
+        }
+    }
+
+    struct pop_stats {
+        double mean_rel = 0.0;
+        double max_rel_seen = 0.0;
+        double mom_norm = 0.0;
+        int64_t active_neurons = 0;
+        int64_t total_neurons = 0;
+        int64_t modified_weights = 0;
+        int64_t total_weights = 0;
+    };
+
+    // Apply (or preview without mutating cur/mom) a variance-reduced, neuron-localized, weight-sparse
+    // population of EGGROLL directions with momentum, diagonal Fisher EWC resistance, and cumulative safety cap.
+    pop_stats step_population(
         const std::vector<std::pair<uint64_t, float>> & dirs,
         int rank,
         float beta,
         float max_rel,
         bool commit_to_cur,
-        double & mean_rel,
-        double & max_rel_seen,
-        double & mom_norm_out
+        float neuron_top_k = 1.0f,
+        float weight_top_k = 1.0f,
+        float ewc_scale = 0.25f,
+        float max_cum_rel = 0.30f,
+        bool use_hot_mask = false,
+        const std::vector<std::string> & target_groups = {},
+        int layer_min = 0,
+        int layer_max = 99
     ) {
+        pop_stats ps;
         double sum_rel = 0.0, mx = 0.0, mom_sq = 0.0;
         const float b = std::max(0.0f, std::min(0.95f, beta));
         const float one_m_b = 1.0f - b;
+        const float nk = std::max(0.05f, std::min(1.0f, neuron_top_k));
+        const float wk = std::max(0.05f, std::min(1.0f, weight_top_k));
+        const float ewc = std::max(0.0f, ewc_scale);
+        std::vector<float> row_e, row_e_sort, mag_buf;
+
         for (size_t idx = 0; idx < params.size(); ++idx) {
             auto & ep = params[idx];
+            ps.total_neurons += ep.ne1;
+            ps.total_weights += (int64_t)ep.ne;
+            if (!tensor_in_filter(ep, target_groups, layer_min, layer_max) || dirs.empty()) {
+                ggml_backend_tensor_set(ep.tensor, ep.cur.data(), 0, ep.ne * sizeof(float));
+                continue;
+            }
             const float rms_s = tensor_rms_scale(ep);
+            const uint8_t * rmask = (use_hot_mask && ep.hot_rows.size() == (size_t)ep.ne1) ? ep.hot_rows.data() : nullptr;
             std::fill(ep.scratch.begin(), ep.scratch.end(), 0.0f);
             for (const auto & dw : dirs) {
                 if (std::fabs(dw.second) > 1e-12f) {
                     add_eggroll_inplace(
                         ep.scratch.data(), ep.ne0, ep.ne1,
-                        dw.second * rms_s, dw.first ^ tensor_salt(idx), rank
+                        dw.second * rms_s, dw.first ^ tensor_salt(idx), rank, rmask
                     );
                 }
             }
-            double dsq = 0.0;
+
+            // 1. Exact neuron-level (row) Top-K sparsification if not already masked by hot_rows
+            std::vector<uint8_t> row_active((size_t)ep.ne1, (uint8_t)1);
+            if (rmask) {
+                for (int64_t r = 0; r < ep.ne1; ++r) row_active[(size_t)r] = rmask[r];
+            } else if (nk < 0.999f && ep.ne1 > 2) {
+                row_e.resize((size_t)ep.ne1);
+                for (int64_t r = 0; r < ep.ne1; ++r) {
+                    const float * grow = ep.scratch.data() + (size_t)r * (size_t)ep.ne0;
+                    double gsq = 0.0;
+                    for (int64_t c = 0; c < ep.ne0; ++c) gsq += (double)grow[c] * (double)grow[c];
+                    row_e[(size_t)r] = (float)std::sqrt(gsq);
+                }
+                row_e_sort = row_e;
+                size_t keep = std::max<size_t>(1, (size_t)std::ceil((double)ep.ne1 * (double)nk));
+                size_t nth = (size_t)ep.ne1 - keep;
+                std::nth_element(row_e_sort.begin(), row_e_sort.begin() + nth, row_e_sort.end());
+                float rth = row_e_sort[nth];
+                int64_t kept = 0;
+                for (int64_t r = 0; r < ep.ne1; ++r) {
+                    if (row_e[(size_t)r] >= rth && kept < (int64_t)keep) {
+                        row_active[(size_t)r] = 1;
+                        kept++;
+                    } else {
+                        row_active[(size_t)r] = 0;
+                    }
+                }
+            }
+            for (int64_t r = 0; r < ep.ne1; ++r) {
+                if (row_active[(size_t)r]) {
+                    ps.active_neurons++;
+                } else {
+                    std::memset(ep.scratch.data() + (size_t)r * (size_t)ep.ne0, 0, (size_t)ep.ne0 * sizeof(float));
+                }
+            }
+
+            // 2. Exact weight-level Top-K sparsification inside active neurons (surgical precision!)
+            float w_thresh = 0.0f;
+            if (wk < 0.999f && ep.ne >= 32) {
+                mag_buf.clear();
+                mag_buf.reserve(ep.ne / 4 + 16);
+                for (size_t i = 0; i < ep.ne; ++i) {
+                    float a = std::fabs(ep.scratch[i]);
+                    if (a > 1e-12f) mag_buf.push_back(a);
+                }
+                if (mag_buf.size() >= 16) {
+                    size_t wkeep = std::max<size_t>(1, (size_t)std::ceil((double)mag_buf.size() * (double)wk));
+                    size_t wnth = mag_buf.size() - wkeep;
+                    std::nth_element(mag_buf.begin(), mag_buf.begin() + wnth, mag_buf.end());
+                    w_thresh = mag_buf[wnth];
+                }
+            }
+
+            // 3. Apply momentum + diagonal Fisher EWC elastic protection + per-step & cumulative trust balls
+            double dsq = 0.0, csq = 0.0;
             for (size_t i = 0; i < ep.ne; ++i) {
                 float g = ep.scratch[i];
+                if (w_thresh > 0.0f && std::fabs(g) < w_thresh) g = 0.0f;
+                if (g == 0.0f) {
+                    ep.scratch[i] = ep.cur[i];
+                    double d = (double)ep.cur[i] - (double)ep.orig[i];
+                    double cd = (double)ep.cur[i] - (double)ep.init[i];
+                    dsq += d * d;
+                    csq += cd * cd;
+                    continue;
+                }
+                // Diagonal empirical Fisher EWC resistance protects consolidated weights without slowing unused neurons
+                if (ewc > 0.0f && i < ep.fisher.size()) {
+                    g /= (1.0f + ewc * ep.fisher[i]);
+                }
                 float m_new = (b > 0.0f) ? (b * ep.mom[i] + one_m_b * g) : g;
                 if (!std::isfinite(m_new)) m_new = 0.0f;
                 float cand = ep.cur[i] + m_new;
@@ -468,9 +701,12 @@ struct server_rsi_engine {
                 if (commit_to_cur) {
                     ep.mom[i] = m_new;
                 }
+                ps.modified_weights++;
                 mom_sq += (double)m_new * (double)m_new;
                 double d = (double)cand - (double)ep.orig[i];
+                double cd = (double)cand - (double)ep.init[i];
                 dsq += d * d;
+                csq += cd * cd;
             }
             double rel = std::sqrt(dsq) / ep.orig_norm;
             if (rel > (double)max_rel) {
@@ -479,6 +715,16 @@ struct server_rsi_engine {
                     ep.scratch[i] = ep.orig[i] + (ep.scratch[i] - ep.orig[i]) * s;
                 }
                 rel = (double)max_rel;
+            }
+            // Hard cumulative manifold ceiling vs initial weights (prevents runaway drift across 100-1000+ gens!)
+            if (max_cum_rel > 0.0f) {
+                double crel = std::sqrt(csq) / ep.init_norm;
+                if (crel > (double)max_cum_rel) {
+                    float s = (float)((double)max_cum_rel / crel);
+                    for (size_t i = 0; i < ep.ne; ++i) {
+                        ep.scratch[i] = ep.init[i] + (ep.scratch[i] - ep.init[i]) * s;
+                    }
+                }
             }
             if (commit_to_cur) {
                 std::memcpy(ep.cur.data(), ep.scratch.data(), ep.ne * sizeof(float));
@@ -489,16 +735,18 @@ struct server_rsi_engine {
             sum_rel += rel;
             if (rel > mx) mx = rel;
         }
-        mean_rel = sum_rel / std::max<size_t>(1, params.size());
-        max_rel_seen = mx;
-        mom_norm_out = std::sqrt(mom_sq);
+        ps.mean_rel = sum_rel / std::max<size_t>(1, params.size());
+        ps.max_rel_seen = mx;
+        ps.mom_norm = std::sqrt(mom_sq);
+        return ps;
     }
 
     void apply(float scale, uint64_t seed, float max_rel, double & mean_rel, double & max_rel_seen, int rank = 4) {
-        double mom_norm = 0.0;
         std::vector<std::pair<uint64_t, float>> dirs;
         if (std::fabs(scale) > 1e-12f) dirs.push_back({seed, scale});
-        step_population(dirs, rank, 0.0f, max_rel, true, mean_rel, max_rel_seen, mom_norm);
+        auto ps = step_population(dirs, rank, 0.0f, max_rel, true);
+        mean_rel = ps.mean_rel;
+        max_rel_seen = ps.max_rel_seen;
     }
 
     void restore() {
@@ -507,6 +755,22 @@ struct server_rsi_engine {
             std::fill(ep.mom.begin(), ep.mom.end(), 0.0f);
         }
         push_cur();
+    }
+
+    // Murphy's Law instant 1-generation surgical rollback (reverts last committed gen in ~20 ms!)
+    bool rollback_last_gen() {
+        if (!has_prev_snapshot) return false;
+        for (auto & ep : params) {
+            ep.orig = ep.prev_orig;
+            ep.cur = ep.prev_orig;
+            ep.orig_norm = ep.prev_orig_norm;
+            std::fill(ep.mom.begin(), ep.mom.end(), 0.0f);
+        }
+        has_prev_snapshot = false;
+        if (committed_gens > 0) committed_gens--;
+        rollback_count++;
+        push_cur();
+        return audit_experts() == expert_hash_orig;
     }
 
     bool save_and_commit(const std::string & path) {
@@ -533,8 +797,18 @@ struct server_rsi_engine {
         }
         for (auto & ep : params) {
             bool moved = false;
+            const float inv_rms = 1.0f / std::max(1e-5f, tensor_rms_scale(ep));
+            ep.prev_orig = ep.orig;
+            ep.prev_orig_norm = ep.orig_norm;
             for (size_t i = 0; i < ep.ne; ++i) {
-                if (std::fabs(ep.cur[i] - ep.orig[i]) > 1e-9f) { moved = true; break; }
+                float d = ep.cur[i] - ep.orig[i];
+                if (std::fabs(d) > 1e-9f) {
+                    moved = true;
+                    float nd = d * inv_rms;
+                    ep.fisher[i] = std::min(16.0f, 0.92f * ep.fisher[i] + 0.08f * nd * nd);
+                } else {
+                    ep.fisher[i] *= 0.98f;
+                }
             }
             if (moved) ep.commit_count++;
             ep.orig = ep.cur;
@@ -543,6 +817,7 @@ struct server_rsi_engine {
             for (float v : ep.orig) sq += (double)v * (double)v;
             ep.orig_norm = std::sqrt(sq) + 1e-12;
         }
+        has_prev_snapshot = true;
         committed_gens++;
         push_cur();
         return true;

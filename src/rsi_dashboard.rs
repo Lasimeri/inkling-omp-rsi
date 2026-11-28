@@ -333,7 +333,7 @@ impl MonitorState {
     fn new() -> Self {
         Self {
             elapsed_s: 0.0,
-            offload: String::from("Single-GPU 2x115K Q4"),
+            offload: String::from("Single-GPU 1M Unified RAM-KV"),
             mmap_lines: 0,
             edit_tensors: 0,
             edit_mib: 0.0,
@@ -413,8 +413,8 @@ impl MonitorState {
                 if m > 0 {
                     self.last_mistake = if mr.is_empty() { String::from("mistake detected") } else { mr };
                 }
-                self.turn_state = format!("SLOT 1 RSI -- Turn #{} (Slot0 used: {}/115K tok)", seq, n_kv);
-                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI (Slot0 {}/115K tok, {} gen){}",
+                self.turn_state = format!("SLOT 1 RSI -- Turn #{} (Slot0 used: {}/500K tok)", seq, n_kv);
+                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI (Slot0 {}/500K tok, {} gen){}",
                     self.elapsed_s, seq, n_kv, n_gen,
                     if m > 0 { format!(" [MISTAKE: {}]", self.last_mistake) } else { String::new() }));
             }
@@ -443,6 +443,20 @@ impl MonitorState {
                 self.turn_state = format!("BARRIER HELD -- Turn #{} live ZO VRAM weight editing", seq);
                 self.push_feed(if vo > 0 { 1 } else { 5 }, format!("[{:5.0}s] Judge T{}: {} | {}",
                     self.elapsed_s, seq, p_str, o_str));
+            }
+            "jev_ctrl" => {
+                let sub = json_str(line, "subspace").unwrap_or_else(|| String::from("core"));
+                let rho = json_num(line, "rho").unwrap_or(0.5);
+                let dp = json_num(line, "degen_p").unwrap_or(0.0);
+                let ms = json_num(line, "ms").unwrap_or(0.0) as i32;
+                self.push_feed(3, format!("[{:5.0}s] JEV-CPU: {} | rho={:.2} | degen={:.0}% ({}ms)",
+                    self.elapsed_s, sub, rho, dp * 100.0, ms));
+            }
+            "canary_rollback" => {
+                let sig = json_str(line, "sig").unwrap_or_else(|| String::from("degen"));
+                let gnum = json_num(line, "gen").unwrap_or(0.0) as i32;
+                self.push_feed(2, format!("[{:5.0}s] CANARY ROLLBACK -> gen={} (auto-reverted: {})",
+                    self.elapsed_s, gnum, sig));
             }
             "mastery_confirmed" => {
                 let sig = json_str(line, "sig").unwrap_or_else(|| String::from("lesson"));
@@ -507,7 +521,7 @@ impl MonitorState {
             "turn_release" => {
                 let seq = json_num(line, "turn_seq").unwrap_or(0.0) as i32;
                 self.turn_state = format!("IDLE -- Released OMP Slot 0 after Turn #{} (Slot 1 KV cleared)", seq);
-                self.push_feed(3, format!("[{:5.0}s] TURN #{} RSI->OMP released Slot 0 (115K KV intact)",
+                self.push_feed(3, format!("[{:5.0}s] TURN #{} RSI->OMP released Slot 0 (1M Unified KV intact)",
                     self.elapsed_s, seq));
             }
             "done" => {
@@ -1006,7 +1020,7 @@ fn render_all(
 
     let compact_hdr = rows < 22;
     let hw = format!(
-        ":8200 [{}] 2x115K Q4_0 KV | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
+        ":8200 [{}] 1M Unified RAM-KV | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
         if srv_up { "UP" } else { "DN" }, gpu.0 / 1024.0, gpu.1 / 1024.0, gpu.2, gpu.3, gpu.4,
         ram.0, ram.1, if mon.mmap_lines == 0 { "OFF" } else { "ON!" }, mon.disk_syncs,
         ws.frozen_experts, if mon.audit_ok { "0%" } else { "?" }

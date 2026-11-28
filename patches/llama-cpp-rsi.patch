@@ -1,5 +1,5 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a904026..e7eba86 100644
+index a904026..d0e5eae 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -12,6 +12,7 @@
@@ -70,7 +70,7 @@ index a904026..e7eba86 100644
                      std::vector<server_slot *> child_slots;
                      if (task.is_parent()) {
                          // try getting free slots for all child tasks
-@@ -3382,6 +3404,272 @@ private:
+@@ -3382,6 +3404,337 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -154,8 +154,44 @@ index a904026..e7eba86 100644
 +                            float eps = req.value("eps", 0.002f);
 +                            uint64_t seed = req.value("seed", (uint64_t)42);
 +                            int rank = req.value("rank", 4);
-+                            rsi_engine.perturb(eps, seed, rank);
-+                            res->data = json{{"ok", true}, {"eps", eps}, {"seed", seed}, {"rank", rank}};
++                            bool use_hot = req.value("use_hot_mask", false);
++                            int layer_min = req.value("layer_min", 0);
++                            int layer_max = req.value("layer_max", 99);
++                            std::vector<std::string> tgroups;
++                            if (req.contains("target_groups") && req["target_groups"].is_array()) {
++                                for (const auto & g : req["target_groups"]) if (g.is_string()) tgroups.push_back(g.get<std::string>());
++                            }
++                            rsi_engine.perturb(eps, seed, rank, use_hot, tgroups, layer_min, layer_max);
++                            res->data = json{{"ok", true}, {"eps", eps}, {"seed", seed}, {"rank", rank}, {"use_hot_mask", use_hot}};
++                        }
++                    } else if (op == "localize_neurons") {
++                        if (any_busy) {
++                            res->data = json{{"ok", false}, {"busy", true}};
++                        } else {
++                            int rank = req.value("rank", 4);
++                            float neuron_top_k = req.value("neuron_top_k", 0.22f);
++                            int layer_min = req.value("layer_min", 0);
++                            int layer_max = req.value("layer_max", 99);
++                            std::vector<std::string> tgroups;
++                            if (req.contains("target_groups") && req["target_groups"].is_array()) {
++                                for (const auto & g : req["target_groups"]) if (g.is_string()) tgroups.push_back(g.get<std::string>());
++                            }
++                            std::vector<std::pair<uint64_t, float>> dirs;
++                            if (req.contains("directions") && req["directions"].is_array()) {
++                                for (const auto & item : req["directions"]) {
++                                    if (!item.is_object()) continue;
++                                    dirs.push_back({item.value("seed", (uint64_t)42), item.value("weight", 0.0f)});
++                                }
++                            }
++                            int64_t hn = 0, tn = 0, ht = 0;
++                            rsi_engine.localize_neurons(dirs, rank, neuron_top_k, tgroups, layer_min, layer_max, hn, tn, ht);
++                            res->data = json{
++                                {"ok", true},
++                                {"hot_neurons", hn},
++                                {"total_neurons", tn},
++                                {"hot_tensors", ht},
++                                {"neuron_top_k", neuron_top_k},
++                            };
 +                        }
 +                    } else if (op == "apply") {
 +                        if (any_busy) {
@@ -176,6 +212,17 @@ index a904026..e7eba86 100644
 +                            int rank = req.value("rank", 4);
 +                            float beta = req.value("beta", 0.65f);
 +                            float max_rel = req.value("max_rel", 0.05f);
++                            float neuron_top_k = req.value("neuron_top_k", 1.0f);
++                            float weight_top_k = req.value("weight_top_k", 1.0f);
++                            float ewc_scale = req.value("ewc_scale", 0.25f);
++                            float max_cum_rel = req.value("max_cum_rel", 0.30f);
++                            bool use_hot = req.value("use_hot_mask", false);
++                            int layer_min = req.value("layer_min", 0);
++                            int layer_max = req.value("layer_max", 99);
++                            std::vector<std::string> tgroups;
++                            if (req.contains("target_groups") && req["target_groups"].is_array()) {
++                                for (const auto & g : req["target_groups"]) if (g.is_string()) tgroups.push_back(g.get<std::string>());
++                            }
 +                            std::vector<std::pair<uint64_t, float>> dirs;
 +                            if (req.contains("directions") && req["directions"].is_array()) {
 +                                for (const auto & item : req["directions"]) {
@@ -185,18 +232,36 @@ index a904026..e7eba86 100644
 +                                    dirs.push_back({s, w});
 +                                }
 +                            }
-+                            double mrel = 0.0, mxrel = 0.0, mnorm = 0.0;
 +                            bool do_commit = (op == "apply_pop");
-+                            rsi_engine.step_population(dirs, rank, beta, max_rel, do_commit, mrel, mxrel, mnorm);
++                            auto ps = rsi_engine.step_population(
++                                dirs, rank, beta, max_rel, do_commit,
++                                neuron_top_k, weight_top_k, ewc_scale, max_cum_rel,
++                                use_hot, tgroups, layer_min, layer_max
++                            );
 +                            res->data = json{
 +                                {"ok", true},
 +                                {"committed", do_commit},
 +                                {"rank", rank},
 +                                {"beta", beta},
 +                                {"n_dirs", (int)dirs.size()},
-+                                {"mean_rel", mrel},
-+                                {"max_rel", mxrel},
-+                                {"mom_norm", mnorm},
++                                {"mean_rel", ps.mean_rel},
++                                {"max_rel", ps.max_rel_seen},
++                                {"mom_norm", ps.mom_norm},
++                                {"active_neurons", ps.active_neurons},
++                                {"total_neurons", ps.total_neurons},
++                                {"modified_weights", ps.modified_weights},
++                                {"total_weights", ps.total_weights},
++                            };
++                        }
++                    } else if (op == "rollback_gen") {
++                        if (any_busy) {
++                            res->data = json{{"ok", false}, {"busy", true}};
++                        } else {
++                            bool ok = rsi_engine.rollback_last_gen();
++                            res->data = json{
++                                {"ok", ok},
++                                {"committed_gens", rsi_engine.committed_gens},
++                                {"rollback_count", rsi_engine.rollback_count},
 +                            };
 +                        }
 +                    } else if (op == "restore") {
@@ -343,7 +408,7 @@ index a904026..e7eba86 100644
          }
  
          return true;
-@@ -3519,6 +3807,21 @@ private:
+@@ -3519,6 +3872,21 @@ private:
      }
  
      void update_slots() {
@@ -365,7 +430,7 @@ index a904026..e7eba86 100644
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
          int64_t t_start = ggml_time_us();
-@@ -4782,6 +5085,7 @@ private:
+@@ -4782,6 +5150,7 @@ private:
  
          auto accept_special_token = [&](server_slot & slot, llama_token token) {
              return params_base.special ||
@@ -373,7 +438,7 @@ index a904026..e7eba86 100644
                  slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
          };
  
-@@ -6656,6 +6960,29 @@ void server_routes::init_routes() {
+@@ -6656,6 +7025,29 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };
