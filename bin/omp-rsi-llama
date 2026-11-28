@@ -7,9 +7,11 @@
 #      --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none, 8 cores)
 #      - Slot 0: OMP live session (dedicated 115K / 115,200-tok persistent GPU Q4_0 KV cache)
 #      - Slot 1: In-OMP 3-Loop Frontier EGGROLL Regret-RSI + Live VRAM Editing (dedicated 115K GPU KV)
-#   3) Seeds live weight snapshot and auto-opens (or reuses) ONE unified pure-Rust Konsole RSI
-#      Mission Control Dashboard (Control Monitor + Live Meta-Reasoning + 24-Layer VRAM Weight Map)
-#   4) Waits for vault calibration idle + OMP_STARTUP_DELAY (default 5s) before exec'ing omp
+#   3) Seeds live weight snapshot and launches BOTH omp and the pure-Rust RSI Mission Control
+#      Dashboard inside ONE unified SSH-capable split-pane terminal window (via tmux 3.8 using
+#      TMUX_TMPDIR=runs/tmp, mouse + F2 pane switch + F3 zoom; auto-switches side-by-side vs
+#      stacked by terminal width; falls back to Konsole only if RSI_SINGLE_WINDOW=0).
+#   4) Waits for vault calibration idle + OMP_STARTUP_DELAY before starting omp
 #      loaded with native in-OMP extension (-e omp-extension/rsi-extension.ts) + async NVMe mirror.
 # Pure bash + jq + C/C++/Rust, zero ratatui, zero Python, zero NVMe mmap, zero /tmp.
 set -euo pipefail
@@ -213,8 +215,33 @@ if curl -fsS --max-time 8 -X POST "http://127.0.0.1:${port}/rsi" \
   mv "$live_dir/weights_state.json.tmp" "$live_dir/weights_state.json"
 fi
 
-# 3. Seamlessly open (or reuse) ONE unified pure-Rust Konsole RSI Dashboard (All-in-One 3-in-1 TUI)
-if [[ "${RSI_OPEN_TUI:-1}" != "0" ]]; then
+# 3. Determine interactive single-window (SSH-native tmux) vs headless/scripted mode
+skip_delay=0
+is_print_or_meta=0
+for arg in "$@"; do
+  case "$arg" in
+    --version|-v|--help|-h)
+      skip_delay=1
+      is_print_or_meta=1
+      ;;
+    -p|--print)
+      is_print_or_meta=1
+      ;;
+  esac
+done
+
+is_interactive=0
+if (( is_print_or_meta == 0 )) && [[ -t 0 && -t 1 ]]; then
+  is_interactive=1
+fi
+
+use_single_window=0
+if (( is_interactive == 1 )) && [[ "${RSI_OPEN_TUI:-1}" != "0" && "${RSI_SINGLE_WINDOW:-1}" != "0" ]] && command -v tmux >/dev/null 2>&1; then
+  use_single_window=1
+fi
+
+# Legacy separate Konsole TUI ONLY when explicitly requested via RSI_SINGLE_WINDOW=0
+if (( use_single_window == 0 )) && [[ "${RSI_OPEN_TUI:-1}" != "0" && "${RSI_SINGLE_WINDOW:-1}" == "0" ]]; then
   uid_num="$(id -u)"
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${uid_num}}"
   if [[ -z "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR}/wayland-0" ]]; then
@@ -241,12 +268,10 @@ if [[ "${RSI_OPEN_TUI:-1}" != "0" ]]; then
 fi
 
 # 4. Wait until vault calibration/barrier is idle + startup settle delay before launching OMP
-skip_delay=0
-for arg in "$@"; do
-  [[ "$arg" == "--version" || "$arg" == "-v" || "$arg" == "--help" || "$arg" == "-h" ]] && skip_delay=1
-done
 if (( skip_delay == 0 )); then
-  delay_s="${OMP_STARTUP_DELAY:-5}"
+  default_delay=2
+  (( need_server_start == 1 )) && default_delay=5
+  delay_s="${OMP_STARTUP_DELAY:-$default_delay}"
   echo "[omp-rsi-llama] Waiting for live VRAM vault calibration & barrier to settle..." >&2
   for ((i=0; i<120; i++)); do
     ready=$(curl -fsS --max-time 3 -X POST "http://127.0.0.1:${port}/rsi" \
@@ -277,4 +302,69 @@ if [[ "${RSI_DETACHED_DAEMON:-0}" != "1" && -f "$rsi_ext" ]]; then
   ext_args=(-e "$rsi_ext")
 fi
 
-exec /home/lasimeri/.local/bin/omp --allow-home --model llama-inkblot/inkblot-2-mini-q4 "${ext_args[@]}" "$@"
+omp_cmd=(/home/lasimeri/.local/bin/omp --allow-home --model llama-inkblot/inkblot-2-mini-q4 "${ext_args[@]}" "$@")
+
+if (( use_single_window == 1 )); then
+  cols="$(tput cols 2>/dev/null || echo 160)"
+  lines="$(tput lines 2>/dev/null || echo 45)"
+  if (( cols >= 150 )); then
+    split_args=(-h -l "${RSI_TUI_PCT:-44}%")
+  else
+    split_args=(-v -l "${RSI_TUI_PCT:-38}%")
+  fi
+
+  # Case A: Already inside tmux -> split current window cleanly, focus stays on OMP, close TUI pane on OMP exit
+  if [[ -n "${TMUX:-}" ]]; then
+    dash_pane="$(tmux split-window -d -P -F '#{pane_id}' "${split_args[@]}" -c "$PWD" \
+      "$root/bin/watch-rsi-dashboard.sh" "$live_dir" "$port")"
+    cleanup_tmux_pane() {
+      tmux kill-pane -t "$dash_pane" 2>/dev/null || true
+    }
+    trap cleanup_tmux_pane EXIT INT TERM
+    "${omp_cmd[@]}"
+    exit $?
+  fi
+
+  # Case B: Fresh local terminal or SSH session -> dedicated single-window tmux cockpit (never /tmp!)
+  export TMUX_TMPDIR="$root/runs/tmp"
+  tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
+  tmux_sess="${RSI_TMUX_SESSION:-omp-rsi-$$}"
+
+  omp_cmd_q="$(printf '%q ' "${omp_cmd[@]}")"
+  pane0_cmd="export TMPDIR=$(printf '%q' "$TMPDIR") TMUX_TMPDIR=$(printf '%q' "$TMUX_TMPDIR") INKBLOT_OMP_PORT=$(printf '%q' "$port"); ${omp_cmd_q}; rc=\$?; tmux -L $(printf '%q' "$tmux_sock") kill-session -t $(printf '%q' "$tmux_sess") 2>/dev/null || true; exit \$rc"
+
+  # If user explicitly named a reusable RSI_TMUX_SESSION that already exists, re-attach directly (great for SSH resume!)
+  if [[ -n "${RSI_TMUX_SESSION:-}" ]] && tmux -L "$tmux_sock" has-session -t "$tmux_sess" 2>/dev/null; then
+    exec tmux -L "$tmux_sock" attach-session -t "$tmux_sess"
+  fi
+
+  tmux -L "$tmux_sock" -f /dev/null new-session -d -s "$tmux_sess" -c "$PWD" -x "$cols" -y "$lines" \
+    bash -c "$pane0_cmd"
+
+  # Configure clean single-window SSH-friendly UI on this isolated socket/session
+  tmux -L "$tmux_sock" set-option -g default-terminal "tmux-256color"
+  tmux -L "$tmux_sock" set-option -ga terminal-overrides ",*:RGB"
+  tmux -L "$tmux_sock" set-option -sg escape-time 10
+  tmux -L "$tmux_sock" set-option -g focus-events on
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" mouse on
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" pane-border-style "fg=colour240"
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" pane-active-border-style "fg=colour45"
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status on
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-position bottom
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-style "bg=colour235,fg=colour252"
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-left-length 36
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-right-length 96
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-left " #[fg=colour45,bold]OMP-RSI-LLAMA#[default] │ "
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-right " #[fg=colour82]F2#[default]:Pane  #[fg=colour82]F3#[default]:Zoom  #[fg=colour245]Click/Drag  Ctrl-b d:Detach "
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" window-status-format ""
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" window-status-current-format ""
+  tmux -L "$tmux_sock" bind-key -n F2 select-pane -t :.+
+  tmux -L "$tmux_sock" bind-key -n F3 resize-pane -Z
+
+  tmux -L "$tmux_sock" split-window -d -t "${tmux_sess}:0.0" "${split_args[@]}" -c "$PWD" \
+    "$root/bin/watch-rsi-dashboard.sh" "$live_dir" "$port"
+
+  exec tmux -L "$tmux_sock" attach-session -t "$tmux_sess"
+fi
+
+exec "${omp_cmd[@]}"

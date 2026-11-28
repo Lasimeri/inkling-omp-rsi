@@ -18,8 +18,9 @@ whose live weights are actively fine-tuned in VRAM by the model itself from the 
 4. **Immediate Turn-1 Failure Takeover + Persistent Regret Ledger + Mastery Consolidation (`omp-extension/rsi-extension.ts`):**
    - Native in-OMP v19.2.1 extension (`omp -e`) captures real tool errors, pre-execution tool policy blocks (`turn_end.toolResults`), and cross-turn user corrections into `runs/live/regret_ledger.jsonl` with repeat-escalated counterfactual regret `rho`.
    - Takes over immediately on Turn 1 inside `turn_end` (3-loop failure audit -> counterfactual first-try -> regret synthesis -> `EGGROLL-r4x3` population ZO -> `48`-expert `0.000%`-drift audit -> VRAM commit -> `turn_release` in **`15.4s`**, zero hook timeouts), mirrors asynchronously to `models/Inkblot-2-mini-Q4_0.rsi-live.gguf` via `nice -n 19 ionice -c 3 bin/gguf-apply-delta --in-place` (`fsync()` + immutable baseline `realpath()` guard), and tracks autoregressive first-try mastery (`mastery_confirmed`) on subsequent clean executions.
-5. **Unified Aspect-Ratio-Dynamic Pure-Rust Konsole Mission Control (`bin/rsi-dashboard`):**
-   - Pure Rust 2024 (`rustc -O --edition=2024 -D warnings`, zero `ratatui`, zero external crates) combining Control Monitor + Live Meta-Reasoning + 24-Layer VRAM Weight-Diff Heatmap in one `konsole` window (`[0] ALL`, `[1] MON`, `[2] RSI`, `[3] WGT`).
+5. **Single-Window SSH-Native Unified Cockpit (`bin/omp-rsi-llama` + `bin/rsi-dashboard`):**
+   - Pure Rust 2024 (`rustc -O --edition=2024 -D warnings`, zero `ratatui`, zero external crates) combining Control Monitor + Live Meta-Reasoning + 24-Layer VRAM Weight-Diff Heatmap (`[0] ALL`, `[1] MON`, `[2] RSI`, `[3] WGT`).
+   - Launched automatically side-by-side (or stacked on narrow terminals) with `omp` inside **ONE single terminal window** via isolated `tmux 3.8` (`TMUX_TMPDIR=runs/tmp`, zero `/tmp`, works natively over **SSH** and local terminals alike: `F2` switch pane, `F3` zoom, click/drag divider, `Ctrl-b d` detach, auto-closes cleanly when `omp` exits; set `RSI_SINGLE_WINDOW=0` for legacy separate Konsole window).
 
 ## Directory Layout
 
