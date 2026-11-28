@@ -570,9 +570,10 @@ impl Drop for RsiLockGuard {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut n_ticks: usize = 100;
-    let mut horizon_ms: u64 = 1500;
+    let mut horizon_ms: u64 = 2000;
     let mut port: u16 = 8200;
-    let mut fee_bps: f64 = 0.5;
+    let mut fee_bps: f64 = 0.2;
+    let mut persist_gguf = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -586,7 +587,7 @@ fn main() {
                 i += 2;
             }
             "--horizon-ms" if i + 1 < args.len() => {
-                horizon_ms = args[i + 1].parse::<u64>().unwrap_or(1500).max(150);
+                horizon_ms = args[i + 1].parse::<u64>().unwrap_or(2000).max(150);
                 i += 2;
             }
             "--port" if i + 1 < args.len() => {
@@ -594,14 +595,18 @@ fn main() {
                 i += 2;
             }
             "--fee-bps" if i + 1 < args.len() => {
-                fee_bps = args[i + 1].parse().unwrap_or(0.5);
+                fee_bps = args[i + 1].parse().unwrap_or(0.2);
                 i += 2;
+            }
+            "--persist-gguf" => {
+                persist_gguf = true;
+                i += 1;
             }
             "--pairs" if i + 1 < args.len() => {
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: rsi-crypto-bench [--ticks 100] [--horizon-ms 1500] [--horizon SEC] [--port 8200] [--fee-bps 0.5]");
+                println!("Usage: rsi-crypto-bench [--ticks 100] [--horizon-ms 2000] [--horizon SEC] [--port 8200] [--fee-bps 0.2] [--persist-gguf]");
                 return;
             }
             _ => i += 1,
@@ -686,9 +691,11 @@ fn main() {
         let prev1 = history.last().cloned().unwrap_or_else(|| cur.clone());
         let prev3 = history.get(history.len().saturating_sub(3)).cloned().unwrap_or_else(|| prev1.clone());
         let prev5 = history.get(history.len().saturating_sub(5)).cloned().unwrap_or_else(|| prev3.clone());
+        let prev10 = history.get(history.len().saturating_sub(10)).cloned().unwrap_or_else(|| prev5.clone());
         let r1_bps = (cur.btc_last - prev1.btc_last) / prev1.btc_last.max(1.0) * 10_000.0;
         let r3_bps = (cur.btc_last - prev3.btc_last) / prev3.btc_last.max(1.0) * 10_000.0;
         let r5_bps = (cur.btc_last - prev5.btc_last) / prev5.btc_last.max(1.0) * 10_000.0;
+        let r10_bps = (cur.btc_last - prev10.btc_last) / prev10.btc_last.max(1.0) * 10_000.0;
         let eth_r1 = if prev1.eth_last > 1.0 && cur.eth_last > 1.0 {
             (cur.eth_last - prev1.eth_last) / prev1.eth_last * 10_000.0
         } else { 0.0 };
@@ -700,6 +707,7 @@ fn main() {
 
         let pre_eq = portf.equity(cur.btc_last);
         let pre_unreal = portf.unrealized_usd(cur.btc_last);
+        let pre_unreal_bps = pre_unreal / pre_eq.max(1.0) * 10_000.0;
         let pre_pos_sign = if portf.btc_qty > 1e-8 {
             1.0
         } else if portf.btc_qty < -1e-8 {
@@ -707,13 +715,31 @@ fn main() {
         } else {
             0.0
         };
+        let trend_lbl = if r5_bps > 0.6 || (r3_bps > 0.3 && r10_bps > 0.5) {
+            "UPTREND"
+        } else if r5_bps < -0.6 || (r3_bps < -0.3 && r10_bps < -0.5) {
+            "DOWNTREND"
+        } else {
+            "SIDEWAYS"
+        };
+        let risk_alert = if pre_pos_sign < 0.0 && (pre_unreal_bps < -1.5 || r5_bps > 1.0) {
+            "ALERT: SHORT BLEEDING IN RALLY -> COVER WITH BUY!"
+        } else if pre_pos_sign > 0.0 && (pre_unreal_bps < -1.5 || r5_bps < -1.0) {
+            "ALERT: LONG BLEEDING IN DROP -> EXIT WITH SELL!"
+        } else if pre_pos_sign > 0.0 && pre_unreal_bps > 2.0 && r1_bps < 0.0 {
+            "PROFIT-TAKE OPPORTUNITY: SELL TO LOCK REALIZED GAIN!"
+        } else if pre_pos_sign < 0.0 && pre_unreal_bps > 2.0 && r1_bps > 0.0 {
+            "PROFIT-TAKE OPPORTUNITY: BUY TO LOCK REALIZED GAIN!"
+        } else {
+            "NORMAL"
+        };
 
         let tape_summary = format!(
-            "Tick {}/{} ({}) | BTC: last=${:.2} bid=${:.2} ask=${:.2} sprd={:.2}bps | Ret 1t={:+.2}bps 3t={:+.2}bps 5t={:+.2}bps | ETH={:+.2}bps SOL={:+.2}bps | Pos={} ({:+.5} BTC @${:.2}) | Cash=${:.2} | Eq=${:.2} (Real=${:+.2}, Unr=${:+.2}) | Fills B:{} S:{} | IdleCashStreak={}",
-            tick, n_ticks, cur.source, cur.btc_last, cur.btc_bid, cur.btc_ask, spread_bps,
-            r1_bps, r3_bps, r5_bps, eth_r1, sol_r1,
-            portf.pos_label(), portf.btc_qty, portf.avg_entry, portf.cash_usd, pre_eq,
-            portf.realized_usd, pre_unreal, portf.buys, portf.sells, idle_cash_streak
+            "Tick {}/{} ({}) | TREND={} | BTC=${:.2} sprd={:.2}bps | Ret 1t={:+.2} 3t={:+.2} 5t={:+.2} 10t={:+.2}bps | ETH={:+.2} SOL={:+.2} | Pos={} ({:+.4}BTC @${:.1}) | Unr=${:+.2} ({:+.2}bps) | Real=${:+.2} | Eq=${:.2} | Fills B:{} S:{} | {}",
+            tick, n_ticks, cur.source, trend_lbl, cur.btc_last, spread_bps,
+            r1_bps, r3_bps, r5_bps, r10_bps, eth_r1, sol_r1,
+            portf.pos_label(), portf.btc_qty, portf.avg_entry,
+            pre_unreal, pre_unreal_bps, portf.realized_usd, pre_eq, portf.buys, portf.sells, risk_alert
         );
         let past_ctx = if recent_log.is_empty() {
             String::from("None yet.")
@@ -722,7 +748,7 @@ fn main() {
         };
 
         let prompt = format!(
-            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT ACTIVE PAPER-TRADING CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nYou are an ACTIVE intraday BTC-USD trader (fee={:.1}bps ONLY on BUY/SELL fills; HOLD=0 fee). BUY dips/uptrends, SELL rallies/downtrends to lock realized profit or short drops, HOLD only while riding an active winner or dead tape.\nOutput strictly:\nORDER: BUY or SELL or HOLD\nTHESIS: one short sentence.<|end_message|><|message_model|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT ACTIVE PAPER-TRADING CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nRULES (fee={:.1}bps/fill, HOLD=0 fee):\n1. NEVER stay SHORT while TREND=UPTREND or Unr < -1.5bps: immediately BUY to cover & go LONG!\n2. NEVER stay LONG while TREND=DOWNTREND or Unr < -1.5bps: immediately SELL to exit & protect capital!\n3. Take profits (SELL LONG / BUY SHORT) when Unr > +2.0bps and momentum turns.\n4. Only HOLD when your position matches TREND and is profitable.\nOutput strictly:\nORDER: BUY or SELL or HOLD\nTHESIS: one short sentence.<|end_message|><|message_model|>",
             tape_summary, past_ctx, fee_bps
         );
         let comp_body = format!(
@@ -782,28 +808,45 @@ fn main() {
         let post_unreal = portf.unrealized_usd(next.btc_last);
         let step_pnl_bps = (post_eq - pre_eq) / pre_eq.max(1.0) * 10_000.0;
 
-        // Counterfactual evaluation of BUY vs SELL vs HOLD from pre-tick state (50% active clip):
-        let eff_buy_bps = if pre_pos_sign < 0.0 {
-            0.5 * move_bps - fee_bps // cover short & go 50% long
-        } else if pre_pos_sign == 0.0 {
-            0.5 * move_bps - 0.5 * fee_bps // enter 50% long
-        } else {
-            0.95 * move_bps - 0.45 * fee_bps // add to long
-        };
-        let eff_sell_bps = if pre_pos_sign > 0.0 {
-            -0.5 * fee_bps // exit long to cash (saves -0.5*move_bps loss vs holding!)
-        } else if pre_pos_sign == 0.0 {
-            -0.5 * move_bps - 0.5 * fee_bps // open 50% short
-        } else {
-            -0.95 * move_bps - 0.45 * fee_bps // add to short
-        };
-        let eff_hold_bps = if pre_pos_sign > 0.0 {
-            0.5 * move_bps
+        // Multi-tick trend + position-risk counterfactual oracle (fixes the 1.5s short-squeeze fee trap!):
+        // Combine realized forward move with active multi-tick trend + stop-loss / profit-take awareness!
+        let regime_sig = move_bps + 0.55 * r5_bps + 0.25 * r10_bps;
+        let stop_short_bleed = pre_pos_sign < 0.0 && (pre_unreal_bps < -1.5 || (move_bps > 0.0 && r5_bps > 0.6));
+        let stop_long_bleed = pre_pos_sign > 0.0 && (pre_unreal_bps < -1.5 || (move_bps < 0.0 && r5_bps < -0.6));
+        let take_long_profit = pre_pos_sign > 0.0 && pre_unreal_bps > 2.0 && move_bps <= 0.0;
+        let take_short_profit = pre_pos_sign < 0.0 && pre_unreal_bps > 2.0 && move_bps >= 0.0;
+
+        let eff_buy_bps = if stop_short_bleed {
+            regime_sig.max(1.5) + (-pre_unreal_bps).max(0.0) * 0.6 - fee_bps
+        } else if take_short_profit {
+            pre_unreal_bps * 0.5 - fee_bps
         } else if pre_pos_sign < 0.0 {
-            -0.5 * move_bps
+            0.5 * regime_sig - fee_bps
+        } else if pre_pos_sign == 0.0 {
+            0.5 * regime_sig - 0.5 * fee_bps
         } else {
-            // Small opportunity penalty for staying idle in cash >= 3 consecutive ticks when market moves!
-            if idle_cash_streak >= 3 && move_bps.abs() > 0.25 { -0.25 } else { 0.0 }
+            0.75 * regime_sig - 0.5 * fee_bps
+        };
+        let eff_sell_bps = if stop_long_bleed {
+            (-regime_sig).max(1.5) + (-pre_unreal_bps).max(0.0) * 0.6 - fee_bps
+        } else if take_long_profit {
+            pre_unreal_bps * 0.5 - fee_bps
+        } else if pre_pos_sign > 0.0 {
+            -0.5 * regime_sig - 0.5 * fee_bps
+        } else if pre_pos_sign == 0.0 {
+            -0.5 * regime_sig - 0.5 * fee_bps
+        } else {
+            -0.75 * regime_sig - 0.5 * fee_bps
+        };
+        let eff_hold_bps = if stop_short_bleed || stop_long_bleed {
+            // Explicitly penalize holding a wrong-way bleeding position!
+            -((-pre_unreal_bps).max(1.0) + regime_sig.abs() * 0.5)
+        } else if pre_pos_sign > 0.0 {
+            0.5 * regime_sig
+        } else if pre_pos_sign < 0.0 {
+            -0.5 * regime_sig
+        } else {
+            if idle_cash_streak >= 2 && regime_sig.abs() > 0.4 { -0.4 } else { 0.0 }
         };
 
         let (best_ord, best_bps) = if eff_buy_bps >= eff_sell_bps && eff_buy_bps >= eff_hold_bps {
@@ -819,7 +862,7 @@ fn main() {
             OrderAct::Hold => eff_hold_bps,
         };
         let rho_bps = (best_bps - chosen_est_bps).max(0.0);
-        let hit = order == best_ord || step_pnl_bps > 0.0 || (order == OrderAct::Hold && rho_bps < 0.15);
+        let hit = order == best_ord || (step_pnl_bps > 0.0 && !stop_short_bleed && !stop_long_bleed);
         if hit {
             hits += 1;
         }
@@ -903,8 +946,9 @@ fn main() {
         let mut mod_w = 0i64;
         let mut ent_val = 1.0;
 
-        // Fast adaptive RSI cadence: ALWAYS fire immediately on misses/regret, or every 2nd tick on clean hits!
-        let should_train = order != best_ord || rho_bps > 0.05 || tick % 2 == 0;
+        // ONLY train RSI on genuine mistakes/regret (never reinforce passive HOLDs into mode collapse!)
+        // OR on genuinely profitable BUY/SELL executions!
+        let should_train = (order != best_ord && rho_bps > 0.15) || (did_fill && step_pnl_bps > 0.2);
         if should_train && p_toks.len() >= 8 && w_toks.len() >= 4 && l_toks.len() >= 4 {
             let mut lock_guard = RsiLockGuard::acquire(&base_url, 45_000);
             let mut full_w = p_toks.clone();
@@ -1017,24 +1061,27 @@ fn main() {
                                     commits += 1;
                                     committed_this = true;
                                     lock_guard.dirty_vram = false;
-                                    let lock_f = root.join("runs/gguf-mirror.lock");
-                                    let stamp_f = live_dir.join("server_synced_mtime.stamp");
-                                    let mirror_f = root.join("models/Inkblot-2-mini-Q4_0.rsi-live.gguf");
-                                    let bin_f = root.join("bin/gguf-apply-delta");
-                                    let _ = Command::new("bash")
-                                        .args([
-                                            "-c",
-                                            "exec 8>\"$1\"; flock 8; nice -n 19 ionice -c 3 \"$2\" --in-place \"$3\" \"$4\" >/dev/null 2>&1 && stat -c %Y \"$3\" > \"$5\" 2>/dev/null || true; flock -u 8; exec 8>&-",
-                                            "_",
-                                            &lock_f.to_string_lossy(),
-                                            &bin_f.to_string_lossy(),
-                                            &mirror_f.to_string_lossy(),
-                                            &dp.to_string_lossy(),
-                                            &stamp_f.to_string_lossy(),
-                                        ])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .spawn();
+                                    // Sandbox benchmark in live VRAM by default so it never pollutes OMP coding weights on NVMe!
+                                    if persist_gguf {
+                                        let lock_f = root.join("runs/gguf-mirror.lock");
+                                        let stamp_f = live_dir.join("server_synced_mtime.stamp");
+                                        let mirror_f = root.join("models/Inkblot-2-mini-Q4_0.rsi-live.gguf");
+                                        let bin_f = root.join("bin/gguf-apply-delta");
+                                        let _ = Command::new("bash")
+                                            .args([
+                                                "-c",
+                                                "exec 8>\"$1\"; flock 8; nice -n 19 ionice -c 3 \"$2\" --in-place \"$3\" \"$4\" >/dev/null 2>&1 && stat -c %Y \"$3\" > \"$5\" 2>/dev/null || true; flock -u 8; exec 8>&-",
+                                                "_",
+                                                &lock_f.to_string_lossy(),
+                                                &bin_f.to_string_lossy(),
+                                                &mirror_f.to_string_lossy(),
+                                                &dp.to_string_lossy(),
+                                                &stamp_f.to_string_lossy(),
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .spawn();
+                                    }
                                 }
                             }
                         } else {

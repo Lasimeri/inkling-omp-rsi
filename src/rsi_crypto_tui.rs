@@ -590,13 +590,16 @@ fn render_frame(
     );
     push_row(&mut buf, "\x1b[0;37m", &kpi3, inner_w, plain);
 
-    let hit_bar = bar_meter(hit_pct / 100.0, 14);
+    let eq_tail = &eq_series[eq_series.len().saturating_sub(20)..];
+    let px_tail = &px_series[px_series.len().saturating_sub(20)..];
+    let rho_tail = &rho_series[rho_series.len().saturating_sub(14)..];
+    let hit_bar = bar_meter(hit_pct / 100.0, 12);
     let spk_line = format!(
         "HIT [{}] | EQ: {} | BTC: {} | RHO: {}",
         hit_bar,
-        sparkline(&eq_series),
-        sparkline(&px_series),
-        sparkline(&rho_series)
+        sparkline(eq_tail),
+        sparkline(px_tail),
+        sparkline(rho_tail)
     );
     push_row(&mut buf, "\x1b[0;36m", &spk_line, inner_w, plain);
 
