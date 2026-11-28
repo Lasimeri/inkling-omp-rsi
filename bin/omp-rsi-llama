@@ -2,11 +2,12 @@
 # inkling-omp-rsi/bin/omp-rsi-llama
 # Single-model cold-boot launcher:
 #   1) Initializes writable NVMe disk mirror (Inkblot-2-mini-Q4_0.rsi-live.gguf) from immutable baseline
-#   2) Starts or reuses ONE GPU llama-server (:8200, 2x 500K unified Q4_0 KV cache = 1M total
-#      in system RAM: --ctx-size 1024000 --parallel 2 --kv-unified --no-kv-offload
+#   2) Starts or reuses ONE GPU llama-server (:8200, ALL 24/24 layers & ALL MoE experts 100% on GPU,
+#      2x 200K unified Q4_0 KV cache = 400K (409,600) total in system RAM:
+#      --ctx-size 409600 --parallel 2 --kv-unified --no-kv-offload
 #      --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none, 8 cores)
-#      - Slot 0: OMP live session (500K / 512,000-tok slice of 1M unified Q4_0 system-RAM KV)
-#      - Slot 1: In-OMP Every-Turn Neuron-Surgical EGGROLL RSI (500K slice of 1M unified KV)
+#      - Slot 0: OMP live session (200K / 204,800-tok slice of 400K unified Q4_0 system-RAM KV)
+#      - Slot 1: In-OMP Every-Turn Neuron-Surgical EGGROLL RSI (200K slice of 400K unified KV)
 #   3) Seeds live weight snapshot and launches BOTH omp and the pure-Rust RSI Mission Control
 #      Dashboard inside ONE unified SSH-capable split-pane terminal window (via tmux 3.8 using
 #      TMUX_TMPDIR=runs/tmp, mouse + F2 pane switch + F3 zoom; auto-switches side-by-side vs
@@ -27,6 +28,20 @@ export INKBLOT_OMP_PORT="$port"
 slot_dir="$root/runs/kv-slots"
 live_dir="$root/runs/live"
 export TMPDIR="$root/runs/tmp"
+
+# Helper: find exact llama-server PID listening on target port (never matches wrapper subshells!)
+find_server_pid() {
+  local p="$1"
+  local pid cmd
+  for pid in $(pgrep -x llama-server 2>/dev/null || true); do
+    cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    if [[ "$cmd" == *"--port ${p} "* || "$cmd" == *"--port ${p}" ]]; then
+      echo "$pid"
+      return 0
+    fi
+  done
+  return 0
+}
 
 # Helper: ensure a live tmux session has the rsi-dashboard companion pane intact
 ensure_tmux_dashboard_pane() {
@@ -108,6 +123,16 @@ case "${1:-}" in
     tmux -L "$tmux_sock" kill-session -t "$target"
     exit 0
     ;;
+  --bench-crypto)
+    shift
+    [[ -x "$root/bin/rsi-crypto-bench" ]] || "$root/src/build.sh"
+    exec "$root/bin/rsi-crypto-bench" "$@"
+    ;;
+  --crypto-tui)
+    shift
+    [[ -x "$root/bin/rsi-crypto-tui" ]] || "$root/src/build.sh"
+    exec "$root/bin/rsi-crypto-tui" "$@"
+    ;;
 esac
 
 [[ -x "$server" ]] || { echo "omp-rsi-llama: missing llama-server at $server" >&2; exit 1; }
@@ -124,13 +149,15 @@ touch "$live_dir/live_events.jsonl" "$live_dir/live_thought.stream" "$live_dir/r
 
 # 0. Guarantee the live disk-mirror GGUF reflects the newest accepted delta on disk
 #    (flushes any un-mirrored accepted_slot/gen*.rsidelta left by an interrupted async mirror!)
-target_ctx="${INKBLOT_OMP_CTX:-1024000}"
+target_ctx="${INKBLOT_OMP_CTX:-409600}"
 target_slot_ctx=$(( target_ctx / 2 ))
-kv_mode="${INKBLOT_KV_MODE:-unified-ram}"
+kv_mode="${INKBLOT_KV_MODE:-gpu-unified}"
 sync_stamp="$live_dir/server_synced_mtime.stamp"
 boot_stamp="$live_dir/server_boot.stamp"
 
 if [[ "$model" == "$live_mirror" ]]; then
+  exec 8>"$root/runs/gguf-mirror.lock"
+  flock 8
   mirror_mtime="$(stat -c %Y "$live_mirror" 2>/dev/null || echo 0)"
   pending_deltas=()
   while IFS= read -r dfile; do
@@ -147,16 +174,18 @@ if [[ "$model" == "$live_mirror" ]]; then
     done
     mirror_mtime="$(stat -c %Y "$live_mirror" 2>/dev/null || echo 0)"
   fi
+  flock -u 8
+  exec 8>&-
 fi
 
-# 1. Start or refresh the single GPU llama-server (:8200, 2x115K = 230K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
+# 1. Start or refresh the single GPU llama-server (:8200, 2x500K = 1M Unified RAM Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
 #    Automatically reloads if running server is stale (older model mtime, rebuilt binary, or mismatched ctx/model).
 need_server_start=0
 if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
   need_server_start=1
 else
   reload_reason=""
-  cur_srv_pid="$(pgrep -f "$root/bin/llama-server.*--port ${port}" | head -n1 || true)"
+  cur_srv_pid="$(find_server_pid "$port")"
   cur_model_real="$(readlink -f "$model")"
   cur_bin_mtime="$(stat -c %Y "$(readlink -f "$server")" 2>/dev/null || echo 0)"
   cur_model_mtime="$(stat -c %Y "$cur_model_real" 2>/dev/null || echo 0)"
@@ -172,8 +201,12 @@ else
     cmd_str="$(tr '\0' ' ' < "/proc/${cur_srv_pid}/cmdline" 2>/dev/null || true)"
     if [[ "$cmd_str" != *"$model"* && "$cmd_str" != *"$cur_model_real"* ]]; then
       reload_reason="running server loaded different model path"
+    elif [[ "$kv_mode" == "gpu-unified" && ( "$cmd_str" != *"--kv-unified"* || "$cmd_str" == *"--no-kv-offload"* ) ]]; then
+      reload_reason="KV mode changed to GPU-resident 2x200K unified FlashAttention KV"
     elif [[ "$kv_mode" == "unified-ram" && ( "$cmd_str" != *"--kv-unified"* || "$cmd_str" != *"--no-kv-offload"* ) ]]; then
-      reload_reason="KV mode changed to 1M unified system-RAM KV"
+      reload_reason="KV mode changed to 400K unified system-RAM KV"
+    elif [[ -z "${INKBLOT_OMP_OT:-}" && "$cmd_str" == *"--override-tensor"* ]]; then
+      reload_reason="moving all MoE experts 100% back onto GPU (2x200K = 400K unified KV)"
     fi
     if [[ -z "$reload_reason" && -f "$boot_stamp" ]]; then
       boot_bin_m="$(awk -F= '$1=="bin_mtime"{print $2}' "$boot_stamp" 2>/dev/null || echo 0)"
@@ -217,7 +250,7 @@ fi
 if (( need_server_start == 1 )); then
   model_mtime_now="$(stat -c %Y "$(readlink -f "$model")" 2>/dev/null || echo 0)"
   model_ts_human="$(date -d "@${model_mtime_now}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$model_mtime_now")"
-  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x500K = ${target_ctx} unified RAM Q4_0 KV, 8 cores, mmap=0)..." >&2
+  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, ALL 24/24 GPU, 2x200K = ${target_ctx} ${kv_mode} Q4_0 KV, 8 cores, mmap=0)..." >&2
   echo "[omp-rsi-llama] Loading newest model: $(basename "$model") (mtime ${model_ts_human})" >&2
   exec 9>"$root/runs/llama-start.lock"
   flock 9
@@ -225,22 +258,25 @@ if (( need_server_start == 1 )); then
     free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
     free_mib="${free_mib:-0}"
     moe_ot=()
-    if [[ -n "${INKBLOT_OMP_OT:-}" ]]; then
+    if [[ "${INKBLOT_OMP_OT:-}" == "none" ]]; then
+      moe_ot=()
+    elif [[ -n "${INKBLOT_OMP_OT:-}" ]]; then
       moe_ot=(--override-tensor "$INKBLOT_OMP_OT")
-    elif (( free_mib < 17500 && free_mib >= 15500 )); then
-      moe_ot=(--override-tensor 'blk\.(0|23)\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 15500 && free_mib >= 13500 )); then
+    elif (( free_mib < 15000 )); then
+      # Emergency VRAM guard ONLY if another heavy GPU workload stole >9 GiB VRAM
       moe_ot=(--override-tensor 'blk\.([0-3]|2[0-3])\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 13500 )); then
-      moe_ot=(--override-tensor 'blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU')
     fi
-    kv_flags=(--kv-unified --no-kv-offload)
-    default_batch=256
-    default_ubatch=32
-    if [[ "$kv_mode" == "gpu" ]]; then
-      kv_flags=(--no-kv-unified)
+    kv_flags=(--kv-unified)
+    default_batch=1024
+    default_ubatch=512
+    if [[ "$kv_mode" == "unified-ram" ]]; then
+      kv_flags=(--kv-unified --no-kv-offload)
       default_batch=512
-      default_ubatch=128
+      default_ubatch=64
+    elif [[ "$kv_mode" == "gpu" ]]; then
+      kv_flags=(--no-kv-unified)
+      default_batch=1024
+      default_ubatch=512
     fi
     setsid nohup "$server" \
       --model "$model" \
@@ -286,7 +322,15 @@ curl -fsS --max-time 5 -X POST "http://127.0.0.1:${port}/rsi" \
   jq -e '.ok == true and .n_slots >= 2' >/dev/null \
   || { echo "omp-rsi-llama: port ${port} missing /rsi or --parallel 2; restart server" >&2; exit 1; }
 
-# 2. Native In-OMP RSI Extension (replaces blind detached daemon by default!)
+# 2. Optional Zero-VRAM CPU Jev System-One Controller (127.0.0.1:8097)
+if [[ "${RSI_USE_JEV:-1}" != "0" ]] && [[ -x "/home/lasimeri/.local/bin/jevbase" ]]; then
+  if ! curl -fsS --max-time 1 "http://127.0.0.1:8097/v1/models" >/dev/null 2>&1; then
+    echo "[omp-rsi-llama] Starting CPU Jev System-One controller (:8097, 0 MiB VRAM)..." >&2
+    setsid nohup /home/lasimeri/.local/bin/jevbase serve >"$root/runs/jevbase.log" 2>&1 </dev/null &
+  fi
+fi
+
+# 2b. Native In-OMP RSI Extension (replaces blind detached daemon by default!)
 #    Set RSI_DETACHED_DAEMON=1 only if you explicitly want the legacy detached C++ daemon.
 rsi_ext="$root/omp-extension/rsi-extension.ts"
 if [[ "${RSI_DETACHED_DAEMON:-0}" == "1" ]]; then
@@ -337,8 +381,13 @@ fi
 if (( use_single_window == 0 )) && [[ "${RSI_OPEN_TUI:-1}" != "0" && "${RSI_SINGLE_WINDOW:-1}" == "0" ]]; then
   uid_num="$(id -u)"
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${uid_num}}"
-  if [[ -z "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR}/wayland-0" ]]; then
-    export WAYLAND_DISPLAY="wayland-0"
+  if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    for wsock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+      if [[ -S "$wsock" ]]; then
+        export WAYLAND_DISPLAY="$(basename "$wsock")"
+        break
+      fi
+    done
   fi
   if [[ -z "${DISPLAY:-}" && -S "/tmp/.X11-unix/X0" ]]; then
     export DISPLAY=":0"
@@ -379,7 +428,7 @@ if (( skip_delay == 0 )); then
     sleep 1
   done
   if (( delay_s > 0 )); then
-    echo "[omp-rsi-llama] Single-model 2x500K (1M unified RAM) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
+    echo "[omp-rsi-llama] Single-model ALL-GPU 2x200K (${target_ctx} ${kv_mode}) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
     sleep "$delay_s"
   fi
 fi

@@ -333,7 +333,7 @@ impl MonitorState {
     fn new() -> Self {
         Self {
             elapsed_s: 0.0,
-            offload: String::from("Single-GPU 1M Unified RAM-KV"),
+            offload: String::from("All-GPU 24/24 | 400K Unified KV"),
             mmap_lines: 0,
             edit_tensors: 0,
             edit_mib: 0.0,
@@ -413,8 +413,8 @@ impl MonitorState {
                 if m > 0 {
                     self.last_mistake = if mr.is_empty() { String::from("mistake detected") } else { mr };
                 }
-                self.turn_state = format!("SLOT 1 RSI -- Turn #{} (Slot0 used: {}/500K tok)", seq, n_kv);
-                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI (Slot0 {}/500K tok, {} gen){}",
+                self.turn_state = format!("SLOT 1 RSI -- Turn #{} (Slot0 used: {}/200K tok)", seq, n_kv);
+                self.push_feed(if m > 0 { 2 } else { 3 }, format!("[{:5.0}s] TURN #{} OMP->RSI (Slot0 {}/200K tok, {} gen){}",
                     self.elapsed_s, seq, n_kv, n_gen,
                     if m > 0 { format!(" [MISTAKE: {}]", self.last_mistake) } else { String::new() }));
             }
@@ -443,6 +443,21 @@ impl MonitorState {
                 self.turn_state = format!("BARRIER HELD -- Turn #{} live ZO VRAM weight editing", seq);
                 self.push_feed(if vo > 0 { 1 } else { 5 }, format!("[{:5.0}s] Judge T{}: {} | {}",
                     self.elapsed_s, seq, p_str, o_str));
+            }
+            "paper_trade" => {
+                let tick = json_num(line, "tick").unwrap_or(0.0) as i32;
+                let sym = json_str(line, "sym").unwrap_or_else(|| String::from("BTC"));
+                let act = json_str(line, "action").unwrap_or_else(|| String::from("FLAT"));
+                let best = json_str(line, "best").unwrap_or_else(|| String::from("FLAT"));
+                let px = json_num(line, "price").unwrap_or(0.0);
+                let pnl = json_num(line, "pnl_bps").unwrap_or(0.0);
+                let eq = json_num(line, "equity").unwrap_or(10000.0);
+                let rho = json_num(line, "rho_bps").unwrap_or(0.0);
+                let col = if pnl > 0.0 { 1 } else if pnl < 0.0 { 2 } else { 3 };
+                self.push_feed(col, format!(
+                    "[{:5.0}s] TRADE #{} {} ${:.2} {} (opt:{}) | {:+.2}bps | Eq:${:.2} | rho:{:.2}bps",
+                    self.elapsed_s, tick, sym, px, act, best, pnl, eq, rho
+                ));
             }
             "jev_ctrl" => {
                 let sub = json_str(line, "subspace").unwrap_or_else(|| String::from("core"));
@@ -547,7 +562,7 @@ struct ThoughtState {
 impl ThoughtState {
     fn new() -> Self {
         Self {
-            header: String::from("STANDING BY FOR NEXT OMP TURN [Slot 1 GPU, 4096 tok]"),
+            header: String::from("STANDING BY FOR NEXT OMP TURN [Slot 1 GPU, 200K / 400K Unified KV]"),
             prompt: String::from("Waiting for Slot 0 OMP reasoning turn..."),
             verdict: String::from("IDLE"),
             raw_body: String::new(),
@@ -642,9 +657,13 @@ struct WeightsSnap {
     phase: String,
     scope: String,
     committed_gens: i32,
+    rollback_count: i32,
     editable_tensors: usize,
     changed_tensors: usize,
     total_params: usize,
+    modified_weights: usize,
+    active_neurons: usize,
+    total_neurons: usize,
     editable_mib: f64,
     frozen_experts: usize,
     expert_hash: String,
@@ -662,9 +681,13 @@ impl WeightsSnap {
             phase: String::from("WAITING FOR :8200 /rsi weights"),
             scope: String::from("all"),
             committed_gens: 0,
+            rollback_count: 0,
             editable_tensors: 0,
             changed_tensors: 0,
             total_params: 0,
+            modified_weights: 0,
+            active_neurons: 0,
+            total_neurons: 0,
             editable_mib: 0.0,
             frozen_experts: 48,
             expert_hash: String::from("pending"),
@@ -685,9 +708,13 @@ impl WeightsSnap {
         snap.phase = json_str(raw, "phase").unwrap_or_else(|| String::from("LIVE VRAM (:8200)"));
         snap.scope = json_str(raw, "scope").unwrap_or_else(|| String::from("all"));
         snap.committed_gens = json_num(raw, "committed_gens").unwrap_or(0.0) as i32;
+        snap.rollback_count = json_num(raw, "rollback_count").unwrap_or(0.0) as i32;
         snap.editable_tensors = json_num(raw, "editable_tensors").unwrap_or(0.0) as usize;
         snap.changed_tensors = json_num(raw, "changed_tensors").unwrap_or(0.0) as usize;
         snap.total_params = json_num(raw, "total_params").unwrap_or(0.0) as usize;
+        snap.modified_weights = json_num(raw, "modified_weights").unwrap_or(0.0) as usize;
+        snap.active_neurons = json_num(raw, "active_neurons").unwrap_or(0.0) as usize;
+        snap.total_neurons = json_num(raw, "total_neurons").unwrap_or(0.0) as usize;
         snap.editable_mib = json_num(raw, "editable_mib").unwrap_or(0.0);
         snap.frozen_experts = json_num(raw, "frozen_experts").unwrap_or(48.0) as usize;
         snap.expert_hash = json_str(raw, "expert_hash").unwrap_or_else(|| String::from("?"));
@@ -990,6 +1017,7 @@ fn render_all(
     scroll: usize,
     tick: usize,
     srv_up: bool,
+    jev_up: bool,
     gpu: (f64, f64, i32, i32, i32),
     ram: (f64, f64),
     cols: usize,
@@ -1019,20 +1047,24 @@ fn render_all(
     push_row(&mut buf, "\x1b[1;37m", &title, inner_w);
 
     let compact_hdr = rows < 22;
+    let hash_valid = mon.audit_ok || (!ws.expert_hash.is_empty() && ws.expert_hash != "pending" && ws.expert_hash != "?");
     let hw = format!(
-        ":8200 [{}] 1M Unified RAM-KV | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
-        if srv_up { "UP" } else { "DN" }, gpu.0 / 1024.0, gpu.1 / 1024.0, gpu.2, gpu.3, gpu.4,
+        ":8200 [{}] 2x200K Unified KV | JEV:{} | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
+        if srv_up { "UP" } else { "DN" }, if jev_up { "CPU" } else { "OFF" },
+        gpu.0 / 1024.0, gpu.1 / 1024.0, gpu.2, gpu.3, gpu.4,
         ram.0, ram.1, if mon.mmap_lines == 0 { "OFF" } else { "ON!" }, mon.disk_syncs,
-        ws.frozen_experts, if mon.audit_ok { "0%" } else { "?" }
+        ws.frozen_experts, if hash_valid { "0%" } else { "?" }
     );
     push_row(&mut buf, if srv_up { "\x1b[0;32m" } else { "\x1b[1;31m" }, &hw, inner_w);
 
     if !compact_hdr {
+        let npct = if ws.total_neurons > 0 { (ws.active_neurons as f64 / ws.total_neurons as f64) * 100.0 } else { 0.0 };
+        let wpct = if ws.total_params > 0 { (ws.modified_weights as f64 / ws.total_params as f64) * 100.0 } else { 0.0 };
         let summary = format!(
-            "STATE: {} | Turns:{} Mist:{} Commits:{} Gens:{} | Regret {:.4}->{:.4} | ZO {}/{} {} | Chg {}/{} ({:.3}%)",
-            mon.turn_state, mon.turns_seen, mon.mistakes_seen, mon.commits, ws.committed_gens,
-            mon.base_regret, mon.last_regret, mon.zo_step, mon.zo_steps, sparkline(&mon.loss_hist),
-            ws.changed_tensors, ws.editable_tensors, ws.max_cum_rel.max(ws.max_trial_rel) * 100.0
+            "STATE: {} | Turns:{} Mist:{} Gens:{} RB:{} | N:{:.0}% W:{:.1}% | Regret {:.4}->{:.4} | {} | Max {:.2}%",
+            mon.turn_state, mon.turns_seen, mon.mistakes_seen, ws.committed_gens, ws.rollback_count,
+            npct, wpct, mon.base_regret, mon.last_regret, sparkline(&mon.loss_hist),
+            ws.max_cum_rel.max(ws.max_trial_rel) * 100.0
         );
         push_row(&mut buf, "\x1b[1;33m", &summary, inner_w);
     }
@@ -1385,6 +1417,7 @@ fn main() {
     let mut gpu = (0.0, 24564.0, 0, 0, 0);
     let mut ram = (0.0, 62.7);
     let mut srv_up = false;
+    let mut jev_up = false;
 
     while !STOP.load(Ordering::SeqCst) {
         if !paused {
@@ -1442,6 +1475,7 @@ fn main() {
             gpu = read_gpu_stats();
             ram = read_ram_gib();
             srv_up = tcp_alive(port);
+            jev_up = tcp_alive(8097);
             ws = load_weights(&weights_path, port);
             last_poll = Instant::now();
         }
@@ -1449,7 +1483,7 @@ fn main() {
         let (cols, rows) = term_size();
         render_all(
             &mon, &th, &ws, tab, filter, sort, paused, scroll, tick,
-            srv_up, gpu, ram, cols, rows, oneshot,
+            srv_up, jev_up, gpu, ram, cols, rows, oneshot,
         );
         if oneshot { break; }
         tick = tick.wrapping_add(1);

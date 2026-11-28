@@ -76,14 +76,23 @@ static int copy_file_buffered(const char *src, const char *dst) {
 
 int main(int argc, char **argv) {
     int in_place = 0;
+    int undo_mode = 0;
     const char *base_path = NULL;
     const char *delta_path = NULL;
     const char *out_path = NULL;
 
-    if (argc == 4 && strcmp(argv[1], "--in-place") == 0) {
+    if (argc == 5 && strcmp(argv[1], "--undo") == 0 && strcmp(argv[2], "--in-place") == 0) {
+        undo_mode = 1;
+        in_place = 1;
+        out_path = argv[3];
+        delta_path = argv[4];
+    } else if (argc == 4 && strcmp(argv[1], "--in-place") == 0) {
         in_place = 1;
         out_path = argv[2];
         delta_path = argv[3];
+    }
+
+    if (in_place) {
         char rbuf[PATH_MAX];
         if (realpath(out_path, rbuf)) {
             if (strstr(rbuf, "/Inkblot-2-mini-Q4_0.gguf") || strstr(rbuf, "/Inkblot-2-mini-Q8_0.gguf")) {
@@ -115,10 +124,9 @@ int main(int argc, char **argv) {
         }
     } else {
         fprintf(stderr, "usage: %s <base.gguf> <delta.rsidelta> <out_candidate.gguf>\n"
-                        "   or: %s --in-place <writable_mirror.gguf> <delta.rsidelta>\n", argv[0], argv[0]);
+                        "   or: %s [--undo] --in-place <writable_mirror.gguf> <delta.rsidelta>\n", argv[0], argv[0]);
         return 2;
     }
-    (void)in_place;
 
     FILE *fg = fopen(out_path, "r+b");
     if (!fg) { perror("fopen out"); return 1; }
@@ -191,7 +199,7 @@ int main(int argc, char **argv) {
             if (!isfinite(delta[i])) { fprintf(stderr, "FATAL: non-finite delta in '%s'\n", name); return 3; }
             wsq += (double)w[i] * (double)w[i];
             dsq += (double)delta[i] * (double)delta[i];
-            w[i] += delta[i];
+            w[i] += undo_mode ? -delta[i] : delta[i];
         }
         double rel = sqrt(dsq) / (sqrt(wsq) + 1e-12);
         if (rel > max_rel) max_rel = rel;

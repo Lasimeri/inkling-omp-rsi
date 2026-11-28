@@ -60,6 +60,7 @@ let lastPrompt = "";
 let lastAssistantThinking = "";
 let lastAssistantAnswer = "";
 let lastCommitTurnSeq = -1;
+let lastCommittedDeltaPath = "";
 let lrCooldownTurns = 0;
 let trainingInFlight = false;
 const seenToolCallIds = new Set<string>();
@@ -180,31 +181,37 @@ function thoughtVerdict(v: string): void {
   }
 }
 
-function enqueueAsyncDiskMirror(gen: number, tseq: number, deltaPath: string): void {
-  if (!fs.existsSync(MIRROR_GGUF) || !fs.existsSync(APPLY_DELTA_BIN)) return;
+function enqueueAsyncDiskMirror(gen: number, tseq: number, deltaPath: string, undo = false): void {
+  if (!fs.existsSync(MIRROR_GGUF) || !fs.existsSync(APPLY_DELTA_BIN) || !deltaPath || !fs.existsSync(deltaPath)) return;
   diskMirrorQueue = diskMirrorQueue.then(
     () =>
       new Promise<void>((resolve) => {
         const syncStamp = path.join(LIVE_DIR, "server_synced_mtime.stamp");
+        const lockFile = path.join(ROOT, "runs", "gguf-mirror.lock");
+        const flag = undo ? "--undo" : "";
         const script =
-          `if nice -n 19 ionice -c 3 "$1" --in-place "$2" "$3" >/dev/null 2>&1; then ` +
-          `ok=1; stat -c %Y "$2" > "$8" 2>/dev/null || true; else ok=0; fi; ` +
+          `exec 8>"$9"; flock 8; ` +
+          `if [[ -n "${flag}" ]]; then nice -n 19 ionice -c 3 "$1" --undo --in-place "$2" "$3" >/dev/null 2>&1; rc=$?; ` +
+          `else nice -n 19 ionice -c 3 "$1" --in-place "$2" "$3" >/dev/null 2>&1; rc=$?; fi; ` +
+          `if (( rc == 0 )); then ok=1; stat -c %Y "$2" > "$8" 2>/dev/null || true; else ok=0; fi; ` +
+          `flock -u 8; exec 8>&-; ` +
           `el=$(( ($(date +%s%3N) - $6) )); t_s=$(awk -v e="$el" 'BEGIN{printf "%.3f", e/1000.0}'); ` +
-          `printf '{"ev":"disk_mirror","turn_seq":%s,"gen":%s,"ok":%s,"async":1,"gguf":"%s","t":%s}\\n' "$4" "$5" "$ok" "$2" "$t_s" >> "$7"; ` +
+          `printf '{"ev":"disk_mirror","turn_seq":%s,"gen":%s,"ok":%s,"undo":%s,"async":1,"gguf":"%s","t":%s}\\n' "$4" "$5" "$ok" "${undo ? 1 : 0}" "$2" "$t_s" >> "$7"; ` +
           `exit $(( ok == 1 ? 0 : 1 ))`;
         const child = spawn(
           "bash",
-          ["-c", script, "_", APPLY_DELTA_BIN, MIRROR_GGUF, deltaPath, String(tseq), String(gen), String(T0), EVENTS_PATH, syncStamp],
+          ["-c", script, "_", APPLY_DELTA_BIN, MIRROR_GGUF, deltaPath, String(tseq), String(gen), String(T0), EVENTS_PATH, syncStamp, lockFile],
           { stdio: "ignore", detached: true }
         );
         child.unref();
         child.on("close", (code) => {
           const ok = code === 0;
-          void dumpWeights(ok ? `COMMITTED+DISK_SYNCED_GEN_${gen}` : `COMMITTED_VRAM_DISK_ERR_GEN_${gen}`, tseq);
+          const tag = undo ? `ROLLBACK_DISK_SYNCED_GEN_${gen}` : `COMMITTED+DISK_SYNCED_GEN_${gen}`;
+          void dumpWeights(ok ? tag : `COMMITTED_VRAM_DISK_ERR_GEN_${gen}`, tseq);
           resolve();
         });
         child.on("error", () => {
-          emitEvent({ ev: "disk_mirror", turn_seq: tseq, gen, ok: 0, async: 1, gguf: MIRROR_GGUF });
+          emitEvent({ ev: "disk_mirror", turn_seq: tseq, gen, ok: 0, undo: undo ? 1 : 0, async: 1, gguf: MIRROR_GGUF });
           resolve();
         });
       })
@@ -496,14 +503,14 @@ async function queryJevController(stateText: string, isFailure: boolean): Promis
   if (!JEVBASE_ENABLED) return null;
   const t0 = Date.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 3500);
+  const timer = setTimeout(() => ctrl.abort(), 7500);
   try {
     const resp = await fetch(`${JEVBASE_URL}/v1/systemone`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "jev-latest",
-        state: stateText.slice(0, 1400),
+        state: stateText.slice(0, 900),
         questions: {
           severity: {
             type: "score",
@@ -536,14 +543,18 @@ async function queryJevController(stateText: string, isFailure: boolean): Promis
     if (!resp.ok) return null;
     const data: any = await resp.json();
     const ans = data?.answers || data?.results || data;
-    const sevVal = Number(ans?.severity?.value ?? ans?.severity?.expected ?? (isFailure ? 3.5 : 1.5));
-    const subChoice = String(ans?.subspace?.value ?? ans?.subspace?.choice ?? (isFailure ? "core_reasoning" : "polish_sparse"));
-    const degProb = Number(ans?.degenerate?.probability ?? ans?.degenerate?.p_yes ?? (ans?.degenerate?.value === true ? 0.9 : 0.05));
+    // Exact jevbase /v1/systemone schema:
+    //   score:  { type:"score",  score: 0.0..4.0 }
+    //   choice: { type:"choice", choice: "router_loop" | "core_reasoning" | "polish_sparse" }
+    //   noul:   { type:"noul",   noul: 0.0..1.0 }
+    const sevVal = Number(ans?.severity?.score ?? ans?.severity?.value ?? (isFailure ? 2.8 : 1.0));
+    const subChoice = String(ans?.subspace?.choice ?? ans?.subspace?.value ?? (isFailure ? "core_reasoning" : "polish_sparse"));
+    const degProb = Number(ans?.degenerate?.noul ?? ans?.degenerate?.probability ?? 0.05);
     const subspace: "router_loop" | "core_reasoning" | "polish_sparse" =
       subChoice === "router_loop" || subChoice === "core_reasoning" || subChoice === "polish_sparse"
         ? subChoice
         : (isFailure ? "core_reasoning" : "polish_sparse");
-    const severityRho = Math.max(0.40, Math.min(1.90, 0.25 + sevVal * 0.32));
+    const severityRho = Math.max(0.40, Math.min(1.90, 0.35 + sevVal * 0.36));
     return { ok: true, severityRho, subspace, degeneracyProb: degProb, latencyMs: Date.now() - t0 };
   } catch {
     return null;
@@ -700,7 +711,8 @@ async function runRegretDrivenWeightUpdate(opts: {
   targetRegret?: RegretEntry;
   fastHookMode?: boolean;
   turnMode?: "regret" | "clean_turn"; // EVERY turn in OMP trains: regret-surgery OR clean-turn self-play!
-  jevDecision?: JevDecision | null;
+  jevPromise?: Promise<JevDecision | null>; // runs concurrently on CPU while Slot-1 generates on GPU!
+  hookStartMs?: number;
 }): Promise<{
   ok: boolean;
   committed: boolean;
@@ -720,30 +732,27 @@ async function runRegretDrivenWeightUpdate(opts: {
   turnCounter++;
   const tseq = turnCounter;
   const isCleanTurn = opts.turnMode === "clean_turn";
-  const jev = opts.jevDecision || null;
   const baseRho = opts.targetRegret ? opts.targetRegret.regretScore : (isCleanTurn ? 0.50 : 1.0);
-  const regretRho = jev ? Math.round(((baseRho + jev.severityRho) * 0.5) * 1000) / 1000 : baseRho;
+  let regretRho = baseRho;
   const fastMode = Boolean(opts.fastHookMode);
-  const startMs = Date.now();
-  const lockTtlMs = fastMode ? 24500 : 90000;
-  const zoBudgetMs = fastMode ? (isCleanTurn ? 15500 : 19500) : 120000;
-  const loopMaxTok = fastMode ? 96 : 512;
-  const synthMaxTok = fastMode ? 128 : 640;
+  const startMs = opts.hookStartMs || Date.now();
+  const lockTtlMs = fastMode ? 24000 : 90000;
+  // Strict wall-clock budget measured from the VERY START of turn_end so OMP's 30s hook cap is NEVER breached
+  // even under 1M unified system-memory KV!
+  const zoBudgetMs = fastMode ? (isCleanTurn ? 15500 : 18500) : 120000;
+  const loopMaxTok = fastMode ? 68 : 512;
+  const synthMaxTok = fastMode ? 84 : 640;
   const zoStepsRun = fastMode ? 1 : ZO_STEPS;
   const popK = isCleanTurn ? 2 : (fastMode ? 3 : ZO_POP_K);
 
-  // Surgical architecture & neuron targeting (guided by CPU Jev System-One controller when online!)
+  // Surgical architecture & neuron targeting (refined by CPU Jev once parallel promise resolves!)
   const sigLow = (opts.targetRegret?.signature || opts.source || "").toLowerCase();
-  const isPolicyOrRouting = jev
-    ? jev.subspace === "router_loop"
-    : (sigLow.includes("policy") || sigLow.includes("blocked") || sigLow.includes("tool"));
-  const targetGroups = isCleanTurn
-    ? (jev && jev.subspace === "router_loop" ? ["router", "loop"] : ["loop", "router", "res"])
-    : (isPolicyOrRouting ? ["router", "loop"] : ["all"]);
-  const layerMin = isCleanTurn ? 6 : (isPolicyOrRouting ? 4 : 6);
-  const layerMax = isCleanTurn ? 23 : (isPolicyOrRouting ? 21 : 23);
-  const neuronTopK = isCleanTurn ? 0.16 : (isPolicyOrRouting ? 0.25 : 0.22);
-  const weightTopK = isCleanTurn ? 0.30 : (isPolicyOrRouting ? 0.40 : 0.35);
+  let isPolicyOrRouting = sigLow.includes("policy") || sigLow.includes("blocked") || sigLow.includes("tool");
+  let targetGroups = isCleanTurn ? ["loop", "router", "res"] : (isPolicyOrRouting ? ["router", "loop"] : ["all"]);
+  let layerMin = isCleanTurn ? 6 : (isPolicyOrRouting ? 4 : 6);
+  let layerMax = isCleanTurn ? 23 : (isPolicyOrRouting ? 21 : 23);
+  let neuronTopK = isCleanTurn ? 0.16 : (isPolicyOrRouting ? 0.25 : 0.22);
+  let weightTopK = isCleanTurn ? 0.30 : (isPolicyOrRouting ? 0.40 : 0.35);
   const stepMaxRel = isCleanTurn ? 0.030 : MAX_REL;
   const ewcUse = isCleanTurn ? EWC_SCALE * 1.35 : EWC_SCALE;
   const lrMult = (lrCooldownTurns > 0 ? 0.55 : 1.0) * (isCleanTurn ? 0.72 : 1.0);
@@ -762,6 +771,7 @@ async function runRegretDrivenWeightUpdate(opts: {
   }
 
   let released = false;
+  let dirtyVram = false;
   let committed = false;
   let asyncDiskQueued = false;
   let replayCount = 0;
@@ -825,7 +835,7 @@ async function runRegretDrivenWeightUpdate(opts: {
         `[Tool/Outcome Context]\n${opts.verificationEvidence.slice(0, 320)}\n\n` +
         `Output the tighter, higher-signal ideal reasoning rule + response directly.<|end_message|>`;
       thoughtStart(
-        `EVERY-TURN RSI #${tseq} SELF-PLAY REFINEMENT [CLEAN | Slot0 ${st.slot0_n_tokens || 0}/500K tok]`,
+        `EVERY-TURN RSI #${tseq} SELF-PLAY REFINEMENT [CLEAN | Slot0 ${st.slot0_n_tokens || 0}/200K tok]`,
         opts.taskGoal.slice(0, 300)
       );
       const r1 = await generateSlot1(refinePrompt, synthMaxTok, 0.30, 42 + tseq * 1009);
@@ -856,7 +866,7 @@ async function runRegretDrivenWeightUpdate(opts: {
         `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
 
       thoughtStart(
-        `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/500K tok]`,
+        `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/200K tok]`,
         opts.failedAttempt.slice(0, 320)
       );
       const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
@@ -908,7 +918,37 @@ async function runRegretDrivenWeightUpdate(opts: {
       .trim()
       .slice(0, 750);
 
-    await waitForSlot0Idle(fastMode ? 4000 : 15000);
+    // Harvest parallel CPU Jev System-One decision (zero added latency since it ran concurrently with Slot-1!)
+    if (opts.jevPromise) {
+      const jev = await Promise.race([
+        opts.jevPromise,
+        new Promise<null>((r) => setTimeout(() => r(null), 800)),
+      ]);
+      if (jev && jev.ok) {
+        regretRho = Math.round(((baseRho + jev.severityRho) * 0.5) * 1000) / 1000;
+        if (jev.subspace === "router_loop") {
+          isPolicyOrRouting = true;
+          targetGroups = ["router", "loop"];
+          layerMin = 4;
+          layerMax = 21;
+          neuronTopK = isCleanTurn ? 0.18 : 0.25;
+          weightTopK = isCleanTurn ? 0.32 : 0.40;
+        } else if (jev.subspace === "core_reasoning" && !isCleanTurn) {
+          targetGroups = ["all"];
+          layerMin = 6;
+          layerMax = 23;
+        }
+        emitEvent({
+          ev: "jev_ctrl",
+          subspace: jev.subspace,
+          rho: jev.severityRho,
+          degen_p: Math.round(jev.degeneracyProb * 1000) / 1000,
+          ms: jev.latencyMs,
+        });
+      }
+    }
+
+    await waitForSlot0Idle(fastMode ? 3000 : 15000);
 
     // Build primary contrast group + prioritized replay anchor(s) to prevent catastrophic forgetting!
     const groups: FrontierGroup[] = [];
@@ -932,8 +972,8 @@ async function runRegretDrivenWeightUpdate(opts: {
     }
     groups.push(primaryGrp);
 
-    // Prioritized replay: weight by rho / (1 + masteryCount) so unmastered high-regret lessons stay pinned!
-    const maxReplay = fastMode ? ((Date.now() - startMs < 6000) ? 1 : 0) : 2;
+    // Prioritized replay: weight by rho / (1 + masteryCount) when plenty of hook budget remains!
+    const maxReplay = fastMode ? ((Date.now() - startMs < 5500) ? 1 : 0) : 2;
     const replayCandidates = regretLedger
       .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
       .sort((a, b) => (b.regretScore / (1 + (b.masteryCount || 0))) - (a.regretScore / (1 + (a.masteryCount || 0))))
@@ -988,6 +1028,7 @@ async function runRegretDrivenWeightUpdate(opts: {
       for (let k = 0; k < popK; k++) {
         if (Date.now() - startMs > zoBudgetMs && k > 0) break;
         const seed = 42 * 1337 + tseq * 1009 + step * 97 + k * 7919;
+        dirtyVram = true;
         const p1 = await postRsiSafe({
           op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK,
           use_hot_mask: false, target_groups: targetGroups, layer_min: layerMin, layer_max: layerMax,
@@ -1178,8 +1219,10 @@ async function runRegretDrivenWeightUpdate(opts: {
       const cresp = await postRsiSafe({ op: "commit", delta_path: dp }, 60000);
       if (cresp && cresp.ok) {
         committed = true;
+        dirtyVram = false;
         committedGens = Number(cresp.committed_gens || nextGen);
         lastCommitTurnSeq = tseq;
+        lastCommittedDeltaPath = dp;
         emitEvent({
           ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel,
           active_neurons: activeNeurons, modified_weights: modifiedWeights,
@@ -1222,6 +1265,7 @@ async function runRegretDrivenWeightUpdate(opts: {
       }
     } else {
       await postRsiSafe({ op: "restore" }, 30000);
+      dirtyVram = false;
       await dumpWeights(`KEPT_COMMITTED_GEN_${committedGens}`, tseq);
     }
 
@@ -1242,6 +1286,10 @@ async function runRegretDrivenWeightUpdate(opts: {
   } finally {
     if (!released) {
       released = true;
+      if (dirtyVram) {
+        await postRsiSafe({ op: "restore" }, 10000);
+        dirtyVram = false;
+      }
       await postJson("/rsi", { op: "rsi_unlock" }, 10000);
       await postJson("/rsi", { op: "turn_done", turn_seq: tseq }, 10000);
       emitEvent({
@@ -1265,7 +1313,7 @@ export default function rsiExtension(pi: any) {
       editTensorsN = Number(st.editable_tensors || 300);
       committedGens = Number(st.committed_gens || 0);
       await postJson("/rsi", { op: "set_barrier", enabled: false, timeout_ms: 30000 }, 5000);
-      emitEvent({ ev: "boot", offload: `Frontier NS-EGGROLL-r${EGGROLL_RANK} Every-Turn RSI 1M Unified RAM-KV`, mmap: 0, max_gens: 999, zo_steps: ZO_STEPS });
+      emitEvent({ ev: "boot", offload: `Frontier NS-EGGROLL-r${EGGROLL_RANK} Every-Turn RSI 24/24 All-GPU 2x200K Unified KV`, mmap: 0, max_gens: 999, zo_steps: ZO_STEPS });
       emitEvent({
         ev: "vault",
         edit_tensors: editTensorsN,
@@ -1354,39 +1402,40 @@ export default function rsiExtension(pi: any) {
 
   async function triggerEveryTurnRsi(trigger: string, requireFreshFailureOnly: boolean): Promise<void> {
     if (trainingInFlight) return;
+    const hookStartMs = Date.now();
 
-    // Murphy's Law Canary + Zero-VRAM CPU Jev System-One Controller (127.0.0.1:8097)
+    // Murphy's Law Canary: instant local repetition/collapse check (<1ms) + parallel CPU Jev controller (0ms critical path!)
     const combinedOut = `${lastAssistantThinking}\n${lastAssistantAnswer}`.trim();
     const hasPendingFailure = turnNewRegretIds.length > 0;
-    const jevState = `Goal: ${lastPrompt.slice(0, 350)}\nOutput: ${combinedOut.slice(0, 750)}`;
-    const jev = combinedOut.length >= 24 ? await queryJevController(jevState, hasPendingFailure) : null;
-    if (jev && jev.ok) {
-      emitEvent({
-        ev: "jev_ctrl",
-        subspace: jev.subspace,
-        rho: jev.severityRho,
-        degen_p: Math.round(jev.degeneracyProb * 1000) / 1000,
-        ms: jev.latencyMs,
-      });
-    }
-    const regexDegen = detectOutputDegeneracy(combinedOut);
-    const degenSig = regexDegen || (jev && jev.degeneracyProb >= 0.88 ? `jev_degen_p${Math.round(jev.degeneracyProb * 100)}` : null);
+    const degenSig = detectOutputDegeneracy(combinedOut);
     if (degenSig && lastCommitTurnSeq === turnCounter && turnCounter > 0) {
-      const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
-      if (rb && rb.ok) {
-        committedGens = Number(rb.committed_gens || committedGens);
-        lrCooldownTurns = 3;
-        emitEvent({ ev: "canary_rollback", sig: degenSig, gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
-        await dumpWeights(`CANARY_ROLLBACK_GEN_${committedGens}`, turnCounter);
-        const reg = recordRegret({
-          kind: "tool_error",
-          sourceTool: "self_canary",
-          signature: degenSig,
-          taskGoal: lastPrompt || "Avoid repetition/degeneracy collapse",
-          mistakeTrace: combinedOut.slice(0, 600),
-          errorOutput: `Canary detected output degeneracy (${degenSig}); auto-rolled back 1 gen.`,
-        });
-        turnNewRegretIds.push(reg.id);
+      const rbLock = await postJson("/rsi", { op: "rsi_lock", timeout_ms: 12000 }, 5000);
+      try {
+        if (rbLock && rbLock.ok) {
+          if (rbLock.slot0_busy) await waitForSlot0Idle(4000);
+          const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
+          if (rb && rb.ok) {
+            committedGens = Number(rb.committed_gens || committedGens);
+            lrCooldownTurns = 3;
+            if (lastCommittedDeltaPath) {
+              enqueueAsyncDiskMirror(committedGens, turnCounter, lastCommittedDeltaPath, true);
+              lastCommittedDeltaPath = "";
+            }
+            emitEvent({ ev: "canary_rollback", sig: degenSig, gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
+            await dumpWeights(`CANARY_ROLLBACK_GEN_${committedGens}`, turnCounter);
+            const reg = recordRegret({
+              kind: "tool_error",
+              sourceTool: "self_canary",
+              signature: degenSig,
+              taskGoal: lastPrompt || "Avoid repetition/degeneracy collapse",
+              mistakeTrace: combinedOut.slice(0, 600),
+              errorOutput: `Canary detected output degeneracy (${degenSig}); auto-rolled back 1 gen (VRAM+NVMe).`,
+            });
+            turnNewRegretIds.push(reg.id);
+          }
+        }
+      } finally {
+        if (rbLock && rbLock.ok) await postJson("/rsi", { op: "rsi_unlock" }, 5000);
       }
     }
 
@@ -1401,6 +1450,12 @@ export default function rsiExtension(pi: any) {
       const openRegrets = regretLedger.filter((r) => !r.resolved && (r.attempts || 0) < 2);
       target = [...openRegrets].sort((a, b) => b.ts - a.ts || b.regretScore - a.regretScore)[0];
     }
+
+    const willCleanTrain = !target && requireFreshFailureOnly && EVERY_TURN_RSI && combinedOut.length >= 24 && lastPrompt.length >= 4;
+    if (!target && !willCleanTrain) return;
+
+    const jevState = `Goal: ${lastPrompt.slice(0, 320)}\nOutput: ${combinedOut.slice(0, 560)}`;
+    const jevPromise = combinedOut.length >= 24 ? queryJevController(jevState, hasPendingFailure || Boolean(target)) : undefined;
 
     const latestPass = passedThisRun.length > 0 ? passedThisRun[passedThisRun.length - 1] : null;
     if (target) {
@@ -1417,7 +1472,8 @@ export default function rsiExtension(pi: any) {
           targetRegret: target,
           fastHookMode: true,
           turnMode: "regret",
-          jevDecision: jev,
+          jevPromise,
+          hookStartMs,
         });
       } finally {
         trainingInFlight = false;
@@ -1439,7 +1495,8 @@ export default function rsiExtension(pi: any) {
             : `Clean user-facing turn (${combinedOut.length} chars); distilling sharper ease-of-use path.`,
           fastHookMode: true,
           turnMode: "clean_turn",
-          jevDecision: jev,
+          jevPromise,
+          hookStartMs,
         });
       } finally {
         trainingInFlight = false;
@@ -1643,14 +1700,24 @@ export default function rsiExtension(pi: any) {
     async handler(args: string, ctx: any) {
       const sub = (args || "status").trim().toLowerCase();
       if (sub === "rollback") {
-        const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
-        if (rb && rb.ok) {
-          committedGens = Number(rb.committed_gens || committedGens);
-          emitEvent({ ev: "canary_rollback", sig: "manual_slash", gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
-          await dumpWeights(`MANUAL_ROLLBACK_GEN_${committedGens}`, turnCounter);
-          ctx?.ui?.notify?.(`Rolled back 1 generation in VRAM (now gen=${committedGens}, 48 MoE LOCKED).`, "warning");
-        } else {
-          ctx?.ui?.notify?.("No previous generation snapshot available to roll back.", "info");
+        const rbLock = await postJson("/rsi", { op: "rsi_lock", timeout_ms: 12000 }, 5000);
+        try {
+          if (rbLock && rbLock.ok && rbLock.slot0_busy) await waitForSlot0Idle(4000);
+          const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
+          if (rb && rb.ok) {
+            committedGens = Number(rb.committed_gens || committedGens);
+            if (lastCommittedDeltaPath) {
+              enqueueAsyncDiskMirror(committedGens, turnCounter, lastCommittedDeltaPath, true);
+              lastCommittedDeltaPath = "";
+            }
+            emitEvent({ ev: "canary_rollback", sig: "manual_slash", gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
+            await dumpWeights(`MANUAL_ROLLBACK_GEN_${committedGens}`, turnCounter);
+            ctx?.ui?.notify?.(`Rolled back 1 generation in VRAM + NVMe mirror (now gen=${committedGens}, 48 MoE LOCKED).`, "warning");
+          } else {
+            ctx?.ui?.notify?.("No previous generation snapshot available to roll back.", "info");
+          }
+        } finally {
+          if (rbLock && rbLock.ok) await postJson("/rsi", { op: "rsi_unlock" }, 5000);
         }
         return;
       }
