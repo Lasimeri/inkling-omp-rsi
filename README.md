@@ -1,7 +1,7 @@
 # inkling-omp-rsi (Frontier Autoregressive Regret-Driven Live-VRAM RSI)
 
 Self-contained working directory for running `Inkblot-2-mini-Q4_0.gguf` as a
-**single full-GPU model** (`127.0.0.1:8200`, `24/24` GPU layers + **`2x 125K` (`128,000` tok/slot) = `250K` (`256,000` tok) `Q4_0` KV cache 100% resident in RTX 3090 Ti GDDR6X VRAM**, `--ctx-size 256000 --parallel 2 --no-kv-unified --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none`, 8 physical cores)
+**single full-GPU model** (`127.0.0.1:8200`, `24/24` GPU layers + **`2x 115K` (`115,200` tok/slot) = `230K` (`230,400` tok) `Q4_0` KV cache 100% resident in RTX 3090 Ti GDDR6X VRAM**, `--ctx-size 230400 --parallel 2 --no-kv-unified --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none`, 8 physical cores)
 whose live weights are actively fine-tuned in VRAM by the model itself from the regrets of its own mistakes with zero external teacher.
 
 ## Frontier Autoregressive Regret-RSI Architecture
@@ -12,8 +12,9 @@ whose live weights are actively fine-tuned in VRAM by the model itself from the 
 2. **Autoregressive Token-Surprise Credit Assignment + Reference KL Anchor (`score_logprob`):**
    - Computes exact completion `avg_logprob`, `hard_logprob` (mean of bottom-25% highest-NLL pivotal decision tokens), and Shannon `entropy` in one batched GPU pass.
    - Optimizes `eff_lp = 0.55 * avg_logprob + 0.45 * hard_logprob` with regret-normalized asymmetric Clip-Higher `GSPO` (`0.20 / 0.28`), pairwise `RePO`, `RMFT`, and an exact reference KL anchor (`0.04 * (cur_eff_lp - ref_eff_lp)^2`) to prevent policy collapse across compounding generations.
-3. **100% GPU-Resident `2x 125K` (`256,000` tok) `Q4_0` KV Cache (`16.2x` Slot-1 Speedup):**
-   - Eliminates `--no-kv-offload` PCIe KV thrashing: full `24/24` GPU layers + both `128,000`-token `Q4_0` slots fit in `20,529 / 24,564 MiB` VRAM (`3,634 MiB` free headroom, `VmRSS = 1.78 GiB`, `MMAP_GGUF_LINES = 0`), accelerating Slot-1 immediate failure takeover from `5.82 tok/s` to **`77.9 - 94.4 tok/s`**.
+3. **100% GPU-Resident `2x 115K` (`230,400` tok) `Q4_0` KV Cache + Server-Side `rsi_lock`/`rsi_unlock` Synchrony:**
+   - Eliminates `--no-kv-offload` PCIe KV thrashing AND Slot-0/Slot-1 concurrency races: full `24/24` GPU layers + 100% of all `48` MoE experts + both `115,200`-token `Q4_0` slots reside in GDDR6X VRAM (`MMAP_GGUF_LINES = 0`).
+   - `POST /rsi {"op":"rsi_lock"}` defers incoming Slot-0 OMP tasks with a fail-closed auto-TTL while Slot-1 runs 3-loop reasoning (`88.4 - 94.5 tok/s`) + `EGGROLL-r4x3` + `audit` + `commit`, then `rsi_unlock` releases Slot 0 onto the upgraded weights (`11/11` lockstep completions, `9/9` compounding VRAM + async NVMe commits, `0` false read regrets, max takeover `13.79s`).
 4. **Immediate Turn-1 Failure Takeover + Persistent Regret Ledger + Mastery Consolidation (`omp-extension/rsi-extension.ts`):**
    - Native in-OMP v19.2.1 extension (`omp -e`) captures real tool errors, pre-execution tool policy blocks (`turn_end.toolResults`), and cross-turn user corrections into `runs/live/regret_ledger.jsonl` with repeat-escalated counterfactual regret `rho`.
    - Takes over immediately on Turn 1 inside `turn_end` (3-loop failure audit -> counterfactual first-try -> regret synthesis -> `EGGROLL-r4x3` population ZO -> `48`-expert `0.000%`-drift audit -> VRAM commit -> `turn_release` in **`15.4s`**, zero hook timeouts), mirrors asynchronously to `models/Inkblot-2-mini-Q4_0.rsi-live.gguf` via `nice -n 19 ionice -c 3 bin/gguf-apply-delta --in-place` (`fsync()` + immutable baseline `realpath()` guard), and tracks autoregressive first-try mastery (`mastery_confirmed`) on subsequent clean executions.

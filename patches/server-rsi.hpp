@@ -64,6 +64,8 @@ struct server_rsi_engine {
     bool turn_barrier_enabled = false;
     int64_t barrier_timeout_us = 45000000LL;
     int64_t turn_pending_since_us = 0;
+    bool rsi_locked = false;
+    int64_t rsi_lock_until_us = 0;
     std::vector<completed_turn> turn_queue;
 
     void record_turn(const llama_vocab * vocab, const std::vector<llama_token> & toks, int n_gen, int64_t now_us) {
@@ -104,6 +106,14 @@ struct server_rsi_engine {
     bool barrier_timed_out(int64_t now_us) const {
         if (!turn_barrier_enabled || turn_seq <= turn_acked) return false;
         return (now_us - turn_pending_since_us) >= barrier_timeout_us;
+    }
+
+    bool rsi_lock_active(int64_t now_us) const {
+        return rsi_locked && now_us < rsi_lock_until_us;
+    }
+
+    bool rsi_lock_expired(int64_t now_us) const {
+        return rsi_locked && now_us >= rsi_lock_until_us;
     }
 
     bool get_next_turn(uint64_t after_seq, completed_turn & out) const {

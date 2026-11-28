@@ -1,5 +1,5 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a904026..ee4fa9b 100644
+index a904026..e7eba86 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -12,6 +12,7 @@
@@ -59,10 +59,10 @@ index a904026..ee4fa9b 100644
                          break;
                      }
  
-+                    if (slot->id == 0 && rsi_engine.barrier_blocks_now(ggml_time_us())) {
-+                        // Inter-turn OMP <-> RSI barrier: hold next OMP turn briefly while RSI reasons on prior turn
-+                        SRV_DBG("RSI inter-turn barrier active (turn %llu), defer task, id_task = %d\n",
-+                                (unsigned long long)rsi_engine.turn_seq, id_task);
++                    if (slot->id == 0 && (rsi_engine.barrier_blocks_now(ggml_time_us()) || rsi_engine.rsi_lock_active(ggml_time_us()))) {
++                        // Inter-turn / RSI-lock synchrony barrier: hold next OMP Slot-0 turn while Slot-1 RSI reasons & updates VRAM
++                        SRV_DBG("RSI Slot-0 synchrony lock/barrier active (turn %llu, locked=%d), defer task, id_task = %d\n",
++                                (unsigned long long)rsi_engine.turn_seq, (int)rsi_engine.rsi_locked, id_task);
 +                        queue_tasks.defer(std::move(task));
 +                        break;
 +                    }
@@ -70,7 +70,7 @@ index a904026..ee4fa9b 100644
                      std::vector<server_slot *> child_slots;
                      if (task.is_parent()) {
                          // try getting free slots for all child tasks
-@@ -3382,6 +3404,248 @@ private:
+@@ -3382,6 +3404,272 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -106,6 +106,7 @@ index a904026..ee4fa9b 100644
 +                            {"slot0_n_tokens", slots.empty() ? 0 : (int64_t)slots[0].prompt.tokens.size()},
 +                            {"slot1_busy", slots.size() > 1 ? slots[1].is_processing() : false},
 +                            {"slot1_n_tokens", slots.size() > 1 ? (int64_t)slots[1].prompt.tokens.size() : 0},
++                            {"rsi_locked", rsi_engine.rsi_lock_active(ggml_time_us())},
 +                        };
 +                    } else if (op == "weights") {
 +                        res->data = rsi_engine.weights_snapshot();
@@ -221,6 +222,29 @@ index a904026..ee4fa9b 100644
 +                            bool ok = rsi_engine.save_and_commit(dp);
 +                            res->data = json{{"ok", ok}, {"committed_gens", rsi_engine.committed_gens}, {"delta_path", dp}};
 +                        }
++                    } else if (op == "rsi_lock") {
++                        int64_t tmo_ms = req.value("timeout_ms", (int64_t)25000);
++                        tmo_ms = std::max<int64_t>(2000, std::min<int64_t>(90000, tmo_ms));
++                        rsi_engine.rsi_locked = true;
++                        rsi_engine.rsi_lock_until_us = ggml_time_us() + tmo_ms * 1000LL;
++                        res->data = json{
++                            {"ok", true},
++                            {"locked", true},
++                            {"timeout_ms", tmo_ms},
++                            {"slot0_busy", slot0_busy},
++                            {"slot1_busy", slots.size() > 1 ? slots[1].is_processing() : false},
++                        };
++                    } else if (op == "rsi_unlock") {
++                        rsi_engine.rsi_locked = false;
++                        rsi_engine.rsi_lock_until_us = 0;
++                        if (slots.size() >= 2 && !slots[1].is_processing()) {
++                            llama_memory_t mem = llama_get_memory(ctx_tgt);
++                            if (mem) llama_memory_seq_rm(mem, 1, -1, -1);
++                            slots[1].prompt.tokens.clear();
++                        }
++                        queue_tasks.pop_deferred_task(0);
++                        queue_tasks.pop_deferred_task(0);
++                        res->data = json{{"ok", true}, {"locked", false}};
 +                    } else if (op == "set_barrier") {
 +                        bool en = req.value("enabled", false);
 +                        int64_t tmo_ms = req.value("timeout_ms", (int64_t)30000);
@@ -319,20 +343,29 @@ index a904026..ee4fa9b 100644
          }
  
          return true;
-@@ -3519,6 +3783,12 @@ private:
+@@ -3519,6 +3807,21 @@ private:
      }
  
      void update_slots() {
-+        if (rsi_engine.barrier_timed_out(ggml_time_us())) {
++        const int64_t now_us = ggml_time_us();
++        if (rsi_engine.barrier_timed_out(now_us)) {
 +            SRV_WRN("RSI inter-turn barrier timed out on turn %llu, releasing deferred OMP turn\n",
 +                    (unsigned long long)rsi_engine.turn_seq);
 +            rsi_engine.turn_acked = rsi_engine.turn_seq;
 +            queue_tasks.pop_deferred_task(0);
 +        }
++        if (rsi_engine.rsi_lock_expired(now_us)) {
++            SRV_WRN("RSI Slot-0 synchrony lock TTL expired (turn %llu), releasing deferred OMP tasks\n",
++                    (unsigned long long)rsi_engine.turn_seq);
++            rsi_engine.rsi_locked = false;
++            rsi_engine.rsi_lock_until_us = 0;
++            queue_tasks.pop_deferred_task(0);
++            queue_tasks.pop_deferred_task(0);
++        }
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
          int64_t t_start = ggml_time_us();
-@@ -4782,6 +5052,7 @@ private:
+@@ -4782,6 +5085,7 @@ private:
  
          auto accept_special_token = [&](server_slot & slot, llama_token token) {
              return params_base.special ||
@@ -340,7 +373,7 @@ index a904026..ee4fa9b 100644
                  slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
          };
  
-@@ -6656,6 +6927,29 @@ void server_routes::init_routes() {
+@@ -6656,6 +6960,29 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

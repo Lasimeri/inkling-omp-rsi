@@ -2,11 +2,11 @@
 # inkling-omp-rsi/bin/omp-rsi-llama
 # Single-model cold-boot launcher:
 #   1) Initializes writable NVMe disk mirror (Inkblot-2-mini-Q4_0.rsi-live.gguf) from immutable baseline
-#   2) Starts or reuses ONE GPU llama-server (:8200, 2x 125K Q4_0 KV cache instances = 250K total
-#      resident in RTX 3090 Ti GDDR6X VRAM: --ctx-size 256000 --parallel 2 --no-kv-unified
+#   2) Starts or reuses ONE GPU llama-server (:8200, 2x 115K Q4_0 KV cache instances = 230K total
+#      resident in RTX 3090 Ti GDDR6X VRAM: --ctx-size 230400 --parallel 2 --no-kv-unified
 #      --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode none, 8 cores)
-#      - Slot 0: OMP live session (dedicated 125K / 128,000-tok persistent GPU Q4_0 KV cache)
-#      - Slot 1: In-OMP 3-Loop Frontier EGGROLL Regret-RSI + Live VRAM Editing (dedicated 125K GPU KV)
+#      - Slot 0: OMP live session (dedicated 115K / 115,200-tok persistent GPU Q4_0 KV cache)
+#      - Slot 1: In-OMP 3-Loop Frontier EGGROLL Regret-RSI + Live VRAM Editing (dedicated 115K GPU KV)
 #   3) Seeds live weight snapshot and auto-opens (or reuses) ONE unified pure-Rust Konsole RSI
 #      Mission Control Dashboard (Control Monitor + Live Meta-Reasoning + 24-Layer VRAM Weight Map)
 #   4) Waits for vault calibration idle + OMP_STARTUP_DELAY (default 5s) before exec'ing omp
@@ -38,9 +38,9 @@ fi
 [[ -f "$model" ]] || { echo "omp-rsi-llama: missing model at $model" >&2; exit 1; }
 touch "$live_dir/live_events.jsonl" "$live_dir/live_thought.stream" "$live_dir/regret_ledger.jsonl"
 
-# 1. Start or reuse the single GPU llama-server (:8200, 2x125K = 250K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
+# 1. Start or reuse the single GPU llama-server (:8200, 2x115K = 230K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
 if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x125K = 250K Q4_0 KV, 8 cores, mmap=0)..." >&2
+  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x115K = 230K Q4_0 KV, 8 cores, mmap=0)..." >&2
   exec 9>"$root/runs/llama-start.lock"
   flock 9
   if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
@@ -49,11 +49,11 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; t
     moe_ot=()
     if [[ -n "${INKBLOT_OMP_OT:-}" ]]; then
       moe_ot=(--override-tensor "$INKBLOT_OMP_OT")
-    elif (( free_mib < 20000 && free_mib >= 17500 )); then
+    elif (( free_mib < 18500 && free_mib >= 16500 )); then
       moe_ot=(--override-tensor 'blk\.(0|23)\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 17500 && free_mib >= 15000 )); then
+    elif (( free_mib < 16500 && free_mib >= 14500 )); then
       moe_ot=(--override-tensor 'blk\.([0-3]|2[0-3])\.ffn_.*_exps\.=CPU')
-    elif (( free_mib < 15000 )); then
+    elif (( free_mib < 14500 )); then
       moe_ot=(--override-tensor 'blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU')
     fi
     setsid nohup "$server" \
@@ -63,7 +63,7 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; t
       --n-gpu-layers 999 \
       "${moe_ot[@]}" \
       --load-mode none \
-      --ctx-size "${INKBLOT_OMP_CTX:-256000}" \
+      --ctx-size "${INKBLOT_OMP_CTX:-230400}" \
       --parallel 2 \
       --no-kv-unified \
       --cache-type-k q4_0 --cache-type-v q4_0 \
@@ -166,7 +166,7 @@ if (( skip_delay == 0 )); then
     sleep 1
   done
   if (( delay_s > 0 )); then
-    echo "[omp-rsi-llama] Single-model 2x125K (250K total) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
+    echo "[omp-rsi-llama] Single-model 2x115K (230K total) Q4_0 server calibrated and idle. Launching OMP in ${delay_s}s..." >&2
     sleep "$delay_s"
   fi
 fi

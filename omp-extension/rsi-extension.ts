@@ -73,6 +73,8 @@ interface RegretEntry {
   verifiedSolution?: string;
   verificationEvidence?: string;
   resolvedGen?: number;
+  resolvedAt?: number;
+  attempts?: number;
   masteryCount?: number;
   consolidated?: boolean;
 }
@@ -87,6 +89,7 @@ interface PassTrace {
 
 let regretLedger: RegretEntry[] = [];
 let passedThisRun: PassTrace[] = [];
+let turnNewRegretIds: string[] = [];
 
 function ensureLiveDir(): void {
   fs.mkdirSync(LIVE_DIR, { recursive: true });
@@ -248,22 +251,37 @@ interface ScoreMetrics {
   entropy: number;
 }
 
-async function scoreTrajectory(tokens: number[], promptLen: number): Promise<ScoreMetrics | null> {
-  for (let tries = 0; tries < 20; tries++) {
-    const res = await postJson("/rsi", { op: "score_logprob", id_slot: 1, tokens, prompt_len: promptLen }, 45000);
+async function postRsiSafe(body: Record<string, unknown>, timeoutMs = 45000, maxBusyRetries = 35): Promise<any> {
+  for (let tries = 0; tries < maxBusyRetries; tries++) {
+    const res = await postJson("/rsi", body, timeoutMs);
     if (!res) return null;
     if (res.busy) {
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 120));
       continue;
     }
-    if (!res.ok || typeof res.avg_logprob !== "number") return null;
-    const avgLp = Number(res.avg_logprob);
-    const hardLp = typeof res.hard_logprob === "number" ? Number(res.hard_logprob) : avgLp;
-    const entropy = typeof res.entropy === "number" ? Number(res.entropy) : 0;
-    const effLp = (1 - SURPRISE_ALPHA) * avgLp + SURPRISE_ALPHA * hardLp;
-    return { avgLp, hardLp, effLp, entropy };
+    return res;
   }
-  return null;
+  return { ok: false, busy: true };
+}
+
+async function waitForSlot0Idle(maxWaitMs: number): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const st = await postJson("/rsi", { op: "status" }, 5000);
+    if (st && st.ok && !st.slot0_busy) return true;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return false;
+}
+
+async function scoreTrajectory(tokens: number[], promptLen: number): Promise<ScoreMetrics | null> {
+  const res = await postRsiSafe({ op: "score_logprob", id_slot: 1, tokens, prompt_len: promptLen }, 45000, 40);
+  if (!res || !res.ok || typeof res.avg_logprob !== "number") return null;
+  const avgLp = Number(res.avg_logprob);
+  const hardLp = typeof res.hard_logprob === "number" ? Number(res.hard_logprob) : avgLp;
+  const entropy = typeof res.entropy === "number" ? Number(res.entropy) : 0;
+  const effLp = (1 - SURPRISE_ALPHA) * avgLp + SURPRISE_ALPHA * hardLp;
+  return { avgLp, hardLp, effLp, entropy };
 }
 
 async function generateSlot1(prompt: string, maxTokens: number, temperature: number, seed: number): Promise<{ text: string; tokS: number; nTok: number }> {
@@ -345,21 +363,41 @@ function extractTextFromContent(content: unknown): { text: string; thinking: str
   return { text: text.trim(), thinking: thinking.trim() };
 }
 
-function detectToolFailureSignature(s: string): string | null {
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "glob", "ls", "view_file", "search"]);
+
+function detectToolFailureSignature(s: string, toolName = ""): string | null {
   const low = s.toLowerCase();
+  const head = low.slice(0, 220);
+  // Read-only tools return source code/docs that frequently mention "error" or "shader":
+  // ONLY match explicit tool/policy/filesystem failure prefixes at the start of the output!
+  if (READ_ONLY_TOOLS.has(toolName.toLowerCase())) {
+    const roPatterns = [
+      "blocked by tool policy",
+      "blocked by user policy",
+      "file not found:",
+      "no such file or directory",
+      "permission denied",
+      "enoent:",
+      "invalid arguments",
+    ];
+    for (const p of roPatterns) {
+      if (head.includes(p)) return p;
+    }
+    return null;
+  }
   const patterns = [
-    "blocked by tool policy", "blocked by user policy", "is blocked by",
-    "use the 'read' tool instead", "error[e", "command exited with code",
+    "blocked by tool policy", "blocked by user policy", "is blocked by tool",
+    "use the 'read' tool instead", "use the `read` tool instead",
+    "use the `grep` tool instead", "command exited with code",
     "exit status 1", "exit code 1", "compilation failed", "assertion failed",
-    "panicked at", "test result: failed", "undefined symbol", "undefined reference",
-    "segmentation fault", "shader", "validation error", "invalid arguments",
-    "cannot find", "no such file", "permission denied",
+    "panicked at", "test result: failed", "error[e0", "undefined symbol",
+    "undefined reference", "segmentation fault", "validation error",
+    "could not resolve a syntactic block", "anchors to lines", "file not found:",
+    "rejected:", "nothing was applied", "invalid arguments",
+    "no such file or directory", "permission denied",
   ];
   for (const p of patterns) {
-    if (low.includes(p)) {
-      if (p === "shader" && !low.includes("error") && !low.includes("fail")) continue;
-      return p;
-    }
+    if (low.includes(p)) return p;
   }
   return null;
 }
@@ -566,310 +604,359 @@ async function runRegretDrivenWeightUpdate(opts: {
   const regretRho = opts.targetRegret ? opts.targetRegret.regretScore : 1.0;
   const fastMode = Boolean(opts.fastHookMode);
   const startMs = Date.now();
+  const lockTtlMs = fastMode ? 24500 : 90000;
   const zoBudgetMs = fastMode ? 18500 : 120000;
   const loopMaxTok = fastMode ? 104 : 512;
   const synthMaxTok = fastMode ? 136 : 640;
   const zoStepsRun = fastMode ? 1 : ZO_STEPS;
   const popK = fastMode ? 3 : ZO_POP_K;
 
-  const st = await postJson("/rsi", { op: "status", scope: SCOPE }, 15000);
-  if (!st || !st.ok) {
+  // 1. Acquire server-side Slot-0 synchrony lock BEFORE reasoning/ZO so OMP Turn N+1
+  //    or background memory_summary CANNOT race Slot 1 or trigger {busy:true} aborts!
+  const lockRes = await postJson("/rsi", { op: "rsi_lock", timeout_ms: lockTtlMs }, 10000);
+  if (!lockRes || !lockRes.ok) {
     return {
       ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
       regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
       expertHash: "", summary: "llama-server :8200 /rsi unreachable",
     };
   }
-  editTensorsN = Number(st.editable_tensors || 300);
-  committedGens = Number(st.committed_gens || committedGens);
 
-  emitEvent({
-    ev: "turn_start",
-    turn_seq: tseq,
-    n_kv: Number(st.slot0_n_tokens || 0),
-    n_gen: opts.verifiedSolution.length,
-    think_b: opts.failedAttempt.length,
-    mistake: 1,
-    mistake_reason: `[REGRET rho=${regretRho.toFixed(2)} | ${opts.source}] ${opts.verificationEvidence.slice(0, 100)}`,
-  });
-
-  // 3-Loop Immediate Failure Reasoning on Slot 1:
-  //   Loop 1: Post-mortem of WHY the model failed to do it right the first time
-  //   Loop 2: Counterfactual first-try alternative (higher exploration temp)
-  //   Loop 3: Regret-minimizing synthesis (distills what MUST happen on the first try -> trains VRAM!)
-  const l1Prompt =
-    `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
-    `<|message_user|><|content_text|>IMMEDIATE FAILURE AUDIT (LOOP 1/3, REGRET rho=${regretRho.toFixed(2)}).\n` +
-    `Your tool call just FAILED inside OMP. Diagnose the EXACT reason you did not do it right the first time.\n` +
-    `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
-    `[Failed Attempt & Exact Error]\n${opts.failedAttempt.slice(0, 750)}\n\n` +
-    `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
-
-  thoughtStart(
-    `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/128K tok]`,
-    opts.failedAttempt.slice(0, 320)
-  );
-  const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
-  thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
-  emitEvent({
-    ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
-    win: 1, comp: 1, rep: 0, tok: l1.nTok, tok_s: l1.tokS, pred: "LOOP1-AUDIT", gold: "REGRET-FIX", lp: 0,
-  });
-
-  thoughtStart(
-    `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
-    opts.failedAttempt.slice(0, 320)
-  );
-  const l2 = await generateSlot1(l1Prompt, loopMaxTok, 0.72, 42 + tseq * 1009 + 1);
-  thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
-  emitEvent({
-    ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
-    win: 1, comp: 1, rep: 0, tok: l2.nTok, tok_s: l2.tokS, pred: "LOOP2-ALT", gold: "REGRET-FIX", lp: 0,
-  });
-
-  thoughtStart(
-    `REGRET-RSI #${tseq} LOOP 3/3 REGRET SYNTHESIS (TRAINING) [rho=${regretRho.toFixed(2)}]`,
-    `Synthesizing exact first-try rule from Loop 1 + Loop 2 to eliminate this failure.`
-  );
-  const synthPrompt =
-    `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
-    `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
-    `Combine Loop 1 and Loop 2 below into ONE concise, strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
-    `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
-    `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
-    `[Loop 1 Diagnosis]\n${l1.text.slice(0, 550)}\n\n` +
-    `[Loop 2 Counterfactual]\n${l2.text.slice(0, 550)}\n\n` +
-    `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 350)}\n\n` : ""}` +
-    `Output concisely: (1) Why first try failed, (2) Exact first-try rule, (3) Exact corrected action.<|end_message|>`;
-
-  const synth = await generateSlot1(synthPrompt, synthMaxTok, 0.25, 42 + tseq * 1009 + 2);
-  thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
-  emitEvent({
-    ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
-    win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "LOOP3-SYNTH", gold: "REGRET-FIX", lp: 0,
-  });
-
-  // Build primary regret group + up to 2 recent resolved regret replay anchors (prevents forgetting!)
-  const groups: FrontierGroup[] = [];
-  const primaryGrp = await buildRegretContrastGroup({
-    taskGoal: opts.taskGoal,
-    failedAttempt: opts.failedAttempt,
-    verifiedSolution: opts.verifiedSolution,
-    verificationEvidence: opts.verificationEvidence,
-    regretRho,
-    synthBody: synth.text,
-  });
-  if (!primaryGrp) {
-    return {
-      ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
-      regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
-      expertHash: String(st.expert_hash || ""), summary: "Failed building primary regret contrast group",
-    };
-  }
-  groups.push(primaryGrp);
-
-  const replayCandidates = fastMode
-    ? []
-    : regretLedger
-        .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
-        .slice(-2);
-  let replayCount = 0;
-  for (const rep of replayCandidates) {
-    const rGrp = await buildRegretContrastGroup({
-      taskGoal: rep.taskGoal,
-      failedAttempt: `${rep.errorOutput}\n${rep.mistakeTrace}`,
-      verifiedSolution: rep.verifiedSolution || "",
-      verificationEvidence: rep.verificationEvidence || "prior verified regret fix",
-      regretRho: Math.max(0.5, rep.regretScore * 0.6),
-    });
-    if (rGrp) {
-      groups.push(rGrp);
-      replayCount++;
-    }
-  }
-
-  emitEvent({ ev: "judge", turn_seq: tseq, verdict: 3, l3_win: 1, vs_omp: 1, mistake: 1 });
-
-  // Frontier Variance-Reduced Antithetic EGGROLL (rank-4) Population ZO + Per-Tensor Momentum
-  // + Surprise-Weighted Credit Assignment + Reference KL Anchor in Live RTX 3090 Ti VRAM!
-  const initLoss = await evalMultiRegretLoss(groups);
-  if (initLoss === null) {
-    return {
-      ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
-      regretRho, replayCount, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
-      expertHash: String(st.expert_hash || ""), summary: "Initial multi-regret loss eval failed",
-    };
-  }
-  let curLoss = initLoss;
-  let mrel = 0;
-  let mxrel = 0;
-  let zoOk = true;
-
-  for (let step = 1; step <= zoStepsRun; step++) {
-    if (Date.now() - startMs > zoBudgetMs && step > 1) break;
-    const prog = (step - 1) / Math.max(1, zoStepsRun);
-    const curLr = ZO_LR * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * prog)));
-
-    const popDirs: Array<{ seed: number; weight: number }> = [];
-    let bestSingleLoss = curLoss;
-    let bestSingleSeed = 0;
-    let bestSingleScale = 0;
-    let repLPlus = curLoss;
-    let repLMinus = curLoss;
-    let repGHat = 0;
-
-    for (let k = 0; k < popK; k++) {
-      if (Date.now() - startMs > zoBudgetMs && k > 0) break;
-      const seed = 42 * 1337 + tseq * 1009 + step * 97 + k * 7919;
-      const p1 = await postJson("/rsi", { op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
-      const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
-      if (lPlus === null) { zoOk = false; break; }
-
-      const p2 = await postJson("/rsi", { op: "perturb", eps: -ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
-      const lMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
-      if (lMinus === null) { zoOk = false; break; }
-
-      const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
-      const wDir = (-curLr * gHat) / Math.sqrt(popK);
-      popDirs.push({ seed, weight: wDir });
-      if (k === 0) {
-        repLPlus = lPlus;
-        repLMinus = lMinus;
-        repGHat = gHat;
-      }
-      if (lPlus < bestSingleLoss) {
-        bestSingleLoss = lPlus;
-        bestSingleSeed = seed;
-        bestSingleScale = +ZO_EPS;
-      }
-      if (lMinus < bestSingleLoss) {
-        bestSingleLoss = lMinus;
-        bestSingleSeed = seed;
-        bestSingleScale = -ZO_EPS;
-      }
-    }
-    if (!zoOk || popDirs.length === 0) break;
-
-    // Preview exact population EGGROLL + momentum step without mutating cur/mom
-    const pv = await postJson(
-      "/rsi",
-      { op: "perturb_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
-      30000
-    );
-    const lPop = pv && pv.ok ? await evalMultiRegretLoss(groups) : null;
-    if (lPop === null) { zoOk = false; break; }
-
-    let ap: any = null;
-    if (lPop < curLoss && lPop <= bestSingleLoss) {
-      ap = await postJson(
-        "/rsi",
-        { op: "apply_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
-        30000
-      );
-      if (ap && ap.ok) curLoss = lPop;
-    } else if (bestSingleLoss < curLoss && bestSingleScale !== 0) {
-      ap = await postJson(
-        "/rsi",
-        { op: "apply_pop", directions: [{ seed: bestSingleSeed, weight: bestSingleScale }], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
-        30000
-      );
-      if (ap && ap.ok) curLoss = bestSingleLoss;
-    } else {
-      // Strictly monotonic: reject uphill step and restore exact cur into VRAM
-      ap = await postJson(
-        "/rsi",
-        { op: "apply_pop", directions: [], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
-        30000
-      );
-    }
-    if (!ap || !ap.ok) { zoOk = false; break; }
-    mrel = Number(ap.mean_rel || mrel);
-    mxrel = Number(ap.max_rel || mxrel);
-
-    emitEvent({
-      ev: "zo_step", gen: tseq - 1, step, steps: zoStepsRun,
-      algo: `EGGROLL-r${EGGROLL_RANK}x${popDirs.length}`,
-      l_plus: repLPlus, l_minus: repLMinus, g_hat: repGHat, lr: curLr,
-      l_after: curLoss, mean_rel: mrel, max_rel: mxrel,
-    });
-    await dumpWeights(`EGGROLL_R${EGGROLL_RANK}_POP${popDirs.length}_S${step}`, tseq);
-  }
-
-  const aud = await postJson("/rsi", { op: "audit" }, 30000);
-  const audOk = zoOk && Boolean(aud && aud.ok);
-  const expertHash = String((aud && aud.hash) || st.expert_hash || "");
-  emitEvent({ ev: "audit", gen: tseq - 1, ok: audOk ? 1 : 0, hash: expertHash });
-
-  const lossDrop = initLoss - curLoss;
-  const accept = audOk && lossDrop > 5e-4;
-  emitEvent({
-    ev: "gate_verdict", gen: tseq - 1, accepted: accept ? 1 : 0,
-    base_ok: 1, cand_ok: 1, n: 1,
-    base_regret: initLoss, cand_regret: curLoss, judge_cb: 1, loss_drop: lossDrop,
-  });
-
+  let released = false;
   let committed = false;
   let asyncDiskQueued = false;
-  if (accept) {
-    const nextGen = committedGens + 1;
-    const dp = path.join(LIVE_DIR, `accepted_gen${nextGen}.rsidelta`);
-    const cresp = await postJson("/rsi", { op: "commit", delta_path: dp }, 60000);
-    if (cresp && cresp.ok) {
-      committed = true;
-      committedGens = Number(cresp.committed_gens || nextGen);
-      emitEvent({ ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel });
-      enqueueAsyncDiskMirror(committedGens, tseq, dp);
-      asyncDiskQueued = true;
-      await dumpWeights(`COMMITTED_VRAM+ASYNC_NVME_GEN_${committedGens}`, tseq);
+  let replayCount = 0;
+  let initLoss = 0;
+  let curLoss = 0;
+  let mrel = 0;
+  let mxrel = 0;
+  let expertHash = "";
+  let exitReason = "done";
 
-      // Mark target regret (or create resolved regret record) permanently in ledger!
-      if (opts.targetRegret) {
-        opts.targetRegret.resolved = true;
-        opts.targetRegret.verifiedSolution = opts.verifiedSolution.slice(0, 800);
-        opts.targetRegret.verificationEvidence = opts.verificationEvidence.slice(0, 450);
-        opts.targetRegret.resolvedGen = committedGens;
-        appendLedger(opts.targetRegret);
-      } else {
-        const resolvedEntry: RegretEntry = {
-          id: `reg_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-          ts: Date.now(),
-          kind: "tool_error",
-          sourceTool: opts.source,
-          signature: detectToolFailureSignature(opts.failedAttempt) || "explicit_mistake",
-          taskGoal: opts.taskGoal.slice(0, 500),
-          mistakeTrace: opts.failedAttempt.slice(0, 700),
-          errorOutput: opts.failedAttempt.slice(0, 500),
-          repeatCount: 1,
-          regretScore: regretRho,
-          resolved: true,
-          verifiedSolution: opts.verifiedSolution.slice(0, 800),
-          verificationEvidence: opts.verificationEvidence.slice(0, 450),
-          resolvedGen: committedGens,
-        };
-        regretLedger.push(resolvedEntry);
-        appendLedger(resolvedEntry);
+  try {
+    // Wait cleanly for any already in-flight Slot-0 task to finish (new Slot-0 tasks are locked out!)
+    if (lockRes.slot0_busy) {
+      await waitForSlot0Idle(fastMode ? 6000 : 20000);
+    }
+
+    const st = await postJson("/rsi", { op: "status", scope: SCOPE }, 15000);
+    if (!st || !st.ok) {
+      exitReason = "status_unreachable";
+      return {
+        ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
+        regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+        expertHash: "", summary: "llama-server :8200 /rsi status failed",
+      };
+    }
+    editTensorsN = Number(st.editable_tensors || 300);
+    committedGens = Number(st.committed_gens || committedGens);
+    expertHash = String(st.expert_hash || "");
+
+    if (opts.targetRegret) {
+      opts.targetRegret.attempts = (opts.targetRegret.attempts || 0) + 1;
+    }
+
+    emitEvent({
+      ev: "turn_start",
+      turn_seq: tseq,
+      n_kv: Number(st.slot0_n_tokens || 0),
+      n_gen: opts.verifiedSolution.length,
+      think_b: opts.failedAttempt.length,
+      mistake: 1,
+      mistake_reason: `[REGRET rho=${regretRho.toFixed(2)} | ${opts.source}] ${opts.verificationEvidence.slice(0, 100)}`,
+    });
+
+    // 3-Loop Immediate Failure Reasoning on Slot 1 (100% exclusive GPU speed under rsi_lock!):
+    const l1Prompt =
+      `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+      `<|message_user|><|content_text|>IMMEDIATE FAILURE AUDIT (LOOP 1/3, REGRET rho=${regretRho.toFixed(2)}).\n` +
+      `Your tool call just FAILED inside OMP. Diagnose the EXACT reason you did not do it right the first time.\n` +
+      `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
+      `[Failed Attempt & Exact Error]\n${opts.failedAttempt.slice(0, 750)}\n\n` +
+      `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
+
+    thoughtStart(
+      `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/115K tok]`,
+      opts.failedAttempt.slice(0, 320)
+    );
+    const l1 = await generateSlot1(l1Prompt, loopMaxTok, 0.0, 42 + tseq * 1009);
+    thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
+    emitEvent({
+      ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
+      win: 1, comp: 1, rep: 0, tok: l1.nTok, tok_s: l1.tokS, pred: "LOOP1-AUDIT", gold: "REGRET-FIX", lp: 0,
+    });
+
+    thoughtStart(
+      `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
+      opts.failedAttempt.slice(0, 320)
+    );
+    const l2 = await generateSlot1(l1Prompt, loopMaxTok, 0.72, 42 + tseq * 1009 + 1);
+    thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
+    emitEvent({
+      ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
+      win: 1, comp: 1, rep: 0, tok: l2.nTok, tok_s: l2.tokS, pred: "LOOP2-ALT", gold: "REGRET-FIX", lp: 0,
+    });
+
+    thoughtStart(
+      `REGRET-RSI #${tseq} LOOP 3/3 REGRET SYNTHESIS (TRAINING) [rho=${regretRho.toFixed(2)}]`,
+      `Synthesizing exact first-try rule from Loop 1 + Loop 2 to eliminate this failure.`
+    );
+    const synthPrompt =
+      `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+      `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
+      `Combine Loop 1 and Loop 2 below into ONE concise, strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
+      `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
+      `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
+      `[Loop 1 Diagnosis]\n${l1.text.slice(0, 550)}\n\n` +
+      `[Loop 2 Counterfactual]\n${l2.text.slice(0, 550)}\n\n` +
+      `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 350)}\n\n` : ""}` +
+      `Output concisely: (1) Why first try failed, (2) Exact first-try rule, (3) Exact corrected action.<|end_message|>`;
+
+    const synth = await generateSlot1(synthPrompt, synthMaxTok, 0.25, 42 + tseq * 1009 + 2);
+    thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
+    emitEvent({
+      ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
+      win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "LOOP3-SYNTH", gold: "REGRET-FIX", lp: 0,
+    });
+
+    const effectiveSynth = synth.nTok >= 4 ? synth.text : (l1.nTok >= 4 ? l1.text : l2.text);
+    const distilledRule = effectiveSynth
+      .replace(/<\|[^|>]+\|>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 750);
+
+    // Ensure Slot 0 is 100% idle before scoring/weight perturbation
+    await waitForSlot0Idle(fastMode ? 4000 : 15000);
+
+    // Build primary regret group + up to 2 recent resolved regret replay anchors (prevents forgetting!)
+    const groups: FrontierGroup[] = [];
+    const primaryGrp = await buildRegretContrastGroup({
+      taskGoal: opts.taskGoal,
+      failedAttempt: opts.failedAttempt,
+      verifiedSolution: distilledRule || opts.verifiedSolution,
+      verificationEvidence: opts.verificationEvidence,
+      regretRho,
+      synthBody: effectiveSynth,
+    });
+    if (!primaryGrp) {
+      exitReason = "group_build_failed";
+      await dumpWeights(`SYNC_SKIP_GROUP_GEN_${committedGens}`, tseq);
+      return {
+        ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
+        regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+        expertHash, summary: "Failed building primary regret contrast group",
+      };
+    }
+    groups.push(primaryGrp);
+
+    const replayCandidates = fastMode
+      ? []
+      : regretLedger
+          .filter((r) => r.resolved && r.verifiedSolution && r.id !== opts.targetRegret?.id)
+          .slice(-2);
+    for (const rep of replayCandidates) {
+      const rGrp = await buildRegretContrastGroup({
+        taskGoal: rep.taskGoal,
+        failedAttempt: `${rep.errorOutput}\n${rep.mistakeTrace}`,
+        verifiedSolution: rep.verifiedSolution || "",
+        verificationEvidence: rep.verificationEvidence || "prior verified regret fix",
+        regretRho: Math.max(0.5, rep.regretScore * 0.6),
+      });
+      if (rGrp) {
+        groups.push(rGrp);
+        replayCount++;
       }
     }
-  } else {
-    await postJson("/rsi", { op: "restore" }, 30000);
-    await dumpWeights(`KEPT_COMMITTED_GEN_${committedGens}`, tseq);
+
+    emitEvent({ ev: "judge", turn_seq: tseq, verdict: 3, l3_win: 1, vs_omp: 1, mistake: 1 });
+
+    // Frontier Variance-Reduced Antithetic EGGROLL (rank-4) Population ZO + Per-Tensor Momentum
+    // + Surprise-Weighted Credit Assignment + Reference KL Anchor in Live RTX 3090 Ti VRAM!
+    const initL = await evalMultiRegretLoss(groups);
+    if (initL === null) {
+      exitReason = "init_loss_failed";
+      await dumpWeights(`SYNC_SKIP_EVAL_GEN_${committedGens}`, tseq);
+      return {
+        ok: false, committed: false, asyncDiskQueued: false, gen: committedGens,
+        regretRho, replayCount, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+        expertHash, summary: "Initial multi-regret loss eval failed",
+      };
+    }
+    initLoss = initL;
+    curLoss = initLoss;
+    let zoOk = true;
+
+    for (let step = 1; step <= zoStepsRun; step++) {
+      if (Date.now() - startMs > zoBudgetMs && step > 1) break;
+      const prog = (step - 1) / Math.max(1, zoStepsRun);
+      const curLr = ZO_LR * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * prog)));
+
+      const popDirs: Array<{ seed: number; weight: number }> = [];
+      let bestSingleLoss = curLoss;
+      let bestSingleSeed = 0;
+      let bestSingleScale = 0;
+      let repLPlus = curLoss;
+      let repLMinus = curLoss;
+      let repGHat = 0;
+
+      for (let k = 0; k < popK; k++) {
+        if (Date.now() - startMs > zoBudgetMs && k > 0) break;
+        const seed = 42 * 1337 + tseq * 1009 + step * 97 + k * 7919;
+        const p1 = await postRsiSafe({ op: "perturb", eps: +ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
+        const lPlus = p1 && p1.ok ? await evalMultiRegretLoss(groups) : null;
+        if (lPlus === null) { zoOk = false; break; }
+
+        const p2 = await postRsiSafe({ op: "perturb", eps: -ZO_EPS, seed, rank: EGGROLL_RANK }, 30000);
+        const lMinus = p2 && p2.ok ? await evalMultiRegretLoss(groups) : null;
+        if (lMinus === null) { zoOk = false; break; }
+
+        const gHat = Math.max(-10, Math.min(10, (lPlus - lMinus) / (2 * ZO_EPS)));
+        const wDir = (-curLr * gHat) / Math.sqrt(popK);
+        popDirs.push({ seed, weight: wDir });
+        if (k === 0) {
+          repLPlus = lPlus;
+          repLMinus = lMinus;
+          repGHat = gHat;
+        }
+        if (lPlus < bestSingleLoss) {
+          bestSingleLoss = lPlus;
+          bestSingleSeed = seed;
+          bestSingleScale = +ZO_EPS;
+        }
+        if (lMinus < bestSingleLoss) {
+          bestSingleLoss = lMinus;
+          bestSingleSeed = seed;
+          bestSingleScale = -ZO_EPS;
+        }
+      }
+      if (!zoOk || popDirs.length === 0) break;
+
+      const pv = await postRsiSafe(
+        { op: "perturb_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
+        30000
+      );
+      const lPop = pv && pv.ok ? await evalMultiRegretLoss(groups) : null;
+      if (lPop === null) { zoOk = false; break; }
+
+      let ap: any = null;
+      if (lPop < curLoss && lPop <= bestSingleLoss) {
+        ap = await postRsiSafe(
+          { op: "apply_pop", directions: popDirs, rank: EGGROLL_RANK, beta: EGGROLL_BETA, max_rel: MAX_REL },
+          30000
+        );
+        if (ap && ap.ok) curLoss = lPop;
+      } else if (bestSingleLoss < curLoss && bestSingleScale !== 0) {
+        ap = await postRsiSafe(
+          { op: "apply_pop", directions: [{ seed: bestSingleSeed, weight: bestSingleScale }], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
+          30000
+        );
+        if (ap && ap.ok) curLoss = bestSingleLoss;
+      } else {
+        ap = await postRsiSafe(
+          { op: "apply_pop", directions: [], rank: EGGROLL_RANK, beta: 0.0, max_rel: MAX_REL },
+          30000
+        );
+      }
+      if (!ap || !ap.ok) { zoOk = false; break; }
+      mrel = Number(ap.mean_rel || mrel);
+      mxrel = Number(ap.max_rel || mxrel);
+
+      emitEvent({
+        ev: "zo_step", gen: tseq - 1, step, steps: zoStepsRun,
+        algo: `EGGROLL-r${EGGROLL_RANK}x${popDirs.length}`,
+        l_plus: repLPlus, l_minus: repLMinus, g_hat: repGHat, lr: curLr,
+        l_after: curLoss, mean_rel: mrel, max_rel: mxrel,
+      });
+      await dumpWeights(`EGGROLL_R${EGGROLL_RANK}_POP${popDirs.length}_S${step}`, tseq);
+    }
+
+    const aud = await postRsiSafe({ op: "audit" }, 30000);
+    const audOk = zoOk && Boolean(aud && aud.ok);
+    expertHash = String((aud && aud.hash) || expertHash);
+    emitEvent({ ev: "audit", gen: tseq - 1, ok: audOk ? 1 : 0, hash: expertHash });
+
+    const lossDrop = initLoss - curLoss;
+    const accept = audOk && lossDrop > 5e-4;
+    emitEvent({
+      ev: "gate_verdict", gen: tseq - 1, accepted: accept ? 1 : 0,
+      base_ok: 1, cand_ok: 1, n: 1,
+      base_regret: initLoss, cand_regret: curLoss, judge_cb: 1, loss_drop: lossDrop,
+    });
+
+    if (accept) {
+      const nextGen = committedGens + 1;
+      const dp = path.join(LIVE_DIR, `accepted_gen${nextGen}.rsidelta`);
+      const cresp = await postRsiSafe({ op: "commit", delta_path: dp }, 60000);
+      if (cresp && cresp.ok) {
+        committed = true;
+        committedGens = Number(cresp.committed_gens || nextGen);
+        emitEvent({ ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel });
+        enqueueAsyncDiskMirror(committedGens, tseq, dp);
+        asyncDiskQueued = true;
+        await dumpWeights(`COMMITTED_VRAM+ASYNC_NVME_GEN_${committedGens}`, tseq);
+
+        const savedSol = (distilledRule || opts.verifiedSolution).slice(0, 800);
+        if (opts.targetRegret) {
+          opts.targetRegret.resolved = true;
+          opts.targetRegret.verifiedSolution = savedSol;
+          opts.targetRegret.verificationEvidence = opts.verificationEvidence.slice(0, 450);
+          opts.targetRegret.resolvedGen = committedGens;
+          opts.targetRegret.resolvedAt = Date.now();
+          appendLedger(opts.targetRegret);
+        } else {
+          const resolvedEntry: RegretEntry = {
+            id: `reg_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+            ts: Date.now(),
+            kind: "tool_error",
+            sourceTool: opts.source,
+            signature: detectToolFailureSignature(opts.failedAttempt, opts.source) || "explicit_mistake",
+            taskGoal: opts.taskGoal.slice(0, 500),
+            mistakeTrace: opts.failedAttempt.slice(0, 700),
+            errorOutput: opts.failedAttempt.slice(0, 500),
+            repeatCount: 1,
+            regretScore: regretRho,
+            resolved: true,
+            verifiedSolution: savedSol,
+            verificationEvidence: opts.verificationEvidence.slice(0, 450),
+            resolvedGen: committedGens,
+            resolvedAt: Date.now(),
+          };
+          regretLedger.push(resolvedEntry);
+          appendLedger(resolvedEntry);
+        }
+      }
+    } else {
+      await postRsiSafe({ op: "restore" }, 30000);
+      await dumpWeights(`KEPT_COMMITTED_GEN_${committedGens}`, tseq);
+    }
+
+    const summary = committed
+      ? `REGRET RESOLVED & COMMITTED IN VRAM (gen=${committedGens}, rho=${regretRho.toFixed(2)}, replay=${replayCount}) + NVMe mirror QUEUED ASYNC | ` +
+        `loss ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)} (-${lossDrop.toFixed(4)}) | ` +
+        `${editTensorsN} FP32 tensors (mean ${(mrel * 100).toFixed(3)}%, max ${(mxrel * 100).toFixed(3)}%) | ` +
+        `48 MoE experts LOCKED (0.000% drift, ${expertHash}). Active immediately on your next OMP turn!`
+      : `Kept prior committed gen=${committedGens} (no net regret loss drop: ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)}, audOk=${audOk}).`;
+
+    return {
+      ok: true, committed, asyncDiskQueued, gen: committedGens,
+      regretRho, replayCount, lossBefore: initLoss, lossAfter: curLoss,
+      meanRelPct: mrel * 100, maxRelPct: mxrel * 100, expertHash, summary,
+    };
+  } finally {
+    if (!released) {
+      released = true;
+      await postJson("/rsi", { op: "rsi_unlock" }, 10000);
+      await postJson("/rsi", { op: "turn_done", turn_seq: tseq }, 10000);
+      emitEvent({
+        ev: "turn_release",
+        turn_seq: tseq,
+        committed: committed ? 1 : 0,
+        reason: exitReason,
+        elapsed_ms: Date.now() - startMs,
+      });
+    }
   }
-
-  await postJson("/rsi", { op: "turn_done", turn_seq: tseq }, 10000);
-  emitEvent({ ev: "turn_release", turn_seq: tseq });
-
-  const summary = committed
-    ? `REGRET RESOLVED & COMMITTED IN VRAM (gen=${committedGens}, rho=${regretRho.toFixed(2)}, replay=${replayCount}) + NVMe mirror QUEUED ASYNC | ` +
-      `loss ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)} (-${lossDrop.toFixed(4)}) | ` +
-      `${editTensorsN} FP32 tensors (mean ${(mrel * 100).toFixed(3)}%, max ${(mxrel * 100).toFixed(3)}%) | ` +
-      `48 MoE experts LOCKED (0.000% drift, ${expertHash}). Active immediately on your next OMP turn!`
-    : `Kept prior committed gen=${committedGens} (no net regret loss drop: ${initLoss.toFixed(4)} -> ${curLoss.toFixed(4)}, audOk=${audOk}).`;
-
-  return {
-    ok: true, committed, asyncDiskQueued, gen: committedGens,
-    regretRho, replayCount, lossBefore: initLoss, lossAfter: curLoss,
-    meanRelPct: mrel * 100, maxRelPct: mxrel * 100, expertHash, summary,
-  };
 }
 
 export default function rsiExtension(pi: any) {
@@ -881,7 +968,7 @@ export default function rsiExtension(pi: any) {
       editTensorsN = Number(st.editable_tensors || 300);
       committedGens = Number(st.committed_gens || 0);
       await postJson("/rsi", { op: "set_barrier", enabled: false, timeout_ms: 30000 }, 5000);
-      emitEvent({ ev: "boot", offload: `Frontier EGGROLL-r${EGGROLL_RANK} Regret-RSI 2x125K GPU-KV`, mmap: 0, max_gens: 99, zo_steps: ZO_STEPS });
+      emitEvent({ ev: "boot", offload: `Frontier EGGROLL-r${EGGROLL_RANK} Regret-RSI 2x115K GPU-KV`, mmap: 0, max_gens: 99, zo_steps: ZO_STEPS });
       emitEvent({
         ev: "vault",
         edit_tensors: editTensorsN,
@@ -916,10 +1003,10 @@ export default function rsiExtension(pi: any) {
     if (!text && !raw.isError) return;
     // Avoid recursive meta-regret loops if the model accidentally ran an rsi_* name inside bash
     if (text.includes("rsi_regrets:") || text.includes("rsi_learn_and_commit:") || text.includes("rsi_weights_status:")) return;
-    const sig = detectToolFailureSignature(text);
+    const sig = detectToolFailureSignature(text, toolName);
     const isErr = Boolean(raw.isError) || sig !== null;
     if (isErr) {
-      recordRegret({
+      const reg = recordRegret({
         kind: "tool_error",
         sourceTool: toolName,
         signature: sig || `${toolName}_error`,
@@ -927,6 +1014,7 @@ export default function rsiExtension(pi: any) {
         mistakeTrace: `${lastAssistantThinking}\n${lastAssistantAnswer}`,
         errorOutput: `${toolName}: ${text.slice(0, 420)}`,
       });
+      turnNewRegretIds.push(reg.id);
     } else if (text.length > 0) {
       passedThisRun.push({
         tool: toolName,
@@ -938,11 +1026,18 @@ export default function rsiExtension(pi: any) {
       if (passedThisRun.length > 12) passedThisRun.shift();
 
       // Autoregressive First-Try Mastery Consolidation:
-      // If a resolved regret was caused by a prior mistake and the model now succeeds cleanly
-      // on a later turn without error, increment masteryCount and mark consolidated!
-      const recentResolved = regretLedger.filter(
-        (r) => r.resolved && !r.consolidated && (Date.now() - r.ts) > 5000
-      );
+      // Only confirm mastery when a passing tool completes AFTER the regret was resolved
+      // AND belongs to the matching recovery tool domain!
+      const nowMs = Date.now();
+      const recentResolved = regretLedger.filter((r) => {
+        if (!r.resolved || r.consolidated) return false;
+        const resolvedTs = r.resolvedAt || r.ts;
+        if (nowMs - resolvedTs < 1000) return false;
+        if (r.sourceTool === "bash" && r.signature.includes("policy")) {
+          return toolName === "read" || toolName === "grep" || toolName === "find";
+        }
+        return toolName === r.sourceTool || toolName === "edit" || toolName === "bash";
+      });
       if (recentResolved.length > 0) {
         const target = recentResolved[recentResolved.length - 1];
         target.masteryCount = (target.masteryCount || 0) + 1;
@@ -960,12 +1055,20 @@ export default function rsiExtension(pi: any) {
     }
   }
 
-  async function triggerImmediateFailureRsi(trigger: string): Promise<void> {
+  async function triggerImmediateFailureRsi(trigger: string, requireFreshThisTurn: boolean): Promise<void> {
     if (trainingInFlight) return;
-    const openRegrets = regretLedger.filter((r) => !r.resolved);
-    if (openRegrets.length === 0) return;
-    // Immediately take over on the highest-regret unresolved failure RIGHT NOW (do NOT wait for Turn 2!)
-    const target = [...openRegrets].sort((a, b) => b.regretScore - a.regretScore || b.ts - a.ts)[0];
+    let target: RegretEntry | undefined;
+    if (turnNewRegretIds.length > 0) {
+      // ALWAYS prioritize the freshest failure that JUST occurred on this turn!
+      for (let i = turnNewRegretIds.length - 1; i >= 0; i--) {
+        const cand = regretLedger.find((r) => r.id === turnNewRegretIds[i] && !r.resolved);
+        if (cand) { target = cand; break; }
+      }
+      turnNewRegretIds = [];
+    } else if (!requireFreshThisTurn) {
+      const openRegrets = regretLedger.filter((r) => !r.resolved && (r.attempts || 0) < 2);
+      target = [...openRegrets].sort((a, b) => b.ts - a.ts || b.regretScore - a.regretScore)[0];
+    }
     if (!target) return;
 
     const latestPass = passedThisRun.length > 0 ? passedThisRun[passedThisRun.length - 1] : null;
@@ -996,7 +1099,7 @@ export default function rsiExtension(pi: any) {
     if (userPrompt && (lastAssistantAnswer || lastAssistantThinking)) {
       const corrSig = detectUserCorrection(userPrompt);
       if (corrSig) {
-        recordRegret({
+        const reg = recordRegret({
           kind: "user_correction",
           sourceTool: "user_feedback",
           signature: corrSig,
@@ -1004,6 +1107,7 @@ export default function rsiExtension(pi: any) {
           mistakeTrace: `${lastAssistantThinking}\n${lastAssistantAnswer}`,
           errorOutput: `User corrected previous turn ('${corrSig}'): ${userPrompt.slice(0, 350)}`,
         });
+        turnNewRegretIds.push(reg.id);
       }
     }
     if (userPrompt) lastPrompt = userPrompt;
@@ -1048,15 +1152,14 @@ export default function rsiExtension(pi: any) {
         ingestToolOutcome(tr);
       }
     }
-    // IMMEDIATELY take over on Slot 1 RIGHT NOW if this turn had a tool failure / policy block!
-    // Slot 0 is 100% idle inside turn_end, so RSI reasons on the failure (3 loops), updates VRAM
-    // weights (+ async NVMe mirror), and hands control back BEFORE the next OMP turn even starts!
-    await triggerImmediateFailureRsi("IMMEDIATE-FAILURE-TAKEOVER");
+    // IMMEDIATELY take over on Slot 1 RIGHT NOW if THIS turn produced a tool failure / policy block!
+    // Server-side `rsi_lock` defers Slot 0 until Slot 1 completes 3-loop reasoning + EGGROLL + commit!
+    await triggerImmediateFailureRsi("IMMEDIATE-FAILURE-TAKEOVER", true);
   });
 
-  // 4. Final catch-all at agent_end for any remaining unresolved regrets
+  // 4. Final catch-all at agent_end for any remaining unresolved regrets (up to 2 attempts)
   pi.on("agent_end", async () => {
-    await triggerImmediateFailureRsi("AGENT-END-REGRET-TAKEOVER");
+    await triggerImmediateFailureRsi("AGENT-END-REGRET-TAKEOVER", false);
   });
 
   // 5. Native Tool: `rsi_learn_and_commit` (resolves open regret & updates live VRAM + async NVMe)
