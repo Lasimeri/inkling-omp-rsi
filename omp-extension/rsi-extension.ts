@@ -555,25 +555,60 @@ async function runRegretDrivenWeightUpdate(opts: {
     mistake_reason: `[REGRET rho=${regretRho.toFixed(2)} | ${opts.source}] ${opts.verificationEvidence.slice(0, 100)}`,
   });
 
-  // Loop-3 Regret Post-Mortem & Counterfactual Synthesis on Slot 1
+  // 3-Loop Immediate Failure Reasoning on Slot 1:
+  //   Loop 1: Post-mortem of WHY the model failed to do it right the first time
+  //   Loop 2: Counterfactual first-try alternative (higher exploration temp)
+  //   Loop 3: Regret-minimizing synthesis (distills what MUST happen on the first try -> trains VRAM!)
+  const l1Prompt =
+    `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
+    `<|message_user|><|content_text|>IMMEDIATE FAILURE AUDIT (LOOP 1/3, REGRET rho=${regretRho.toFixed(2)}).\n` +
+    `Your tool call just FAILED inside OMP. Diagnose the EXACT reason you did not do it right the first time.\n` +
+    `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
+    `[Failed Attempt & Exact Error]\n${opts.failedAttempt.slice(0, 750)}\n\n` +
+    `Explain: (1) what exact mistake you made, (2) what exact tool call or code you should have used on the FIRST try.<|end_message|>`;
+
   thoughtStart(
-    `REGRET-RSI #${tseq} [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/128K tok]`,
-    `Mistake: ${opts.failedAttempt.slice(0, 180)} | Fix: ${opts.verificationEvidence.slice(0, 160)}`
+    `REGRET-RSI #${tseq} LOOP 1/3 FAILURE AUDIT [rho=${regretRho.toFixed(2)} | ${opts.source} | Slot0 ${st.slot0_n_tokens || 0}/128K tok]`,
+    opts.failedAttempt.slice(0, 320)
+  );
+  const l1 = await generateSlot1(l1Prompt, 768, 0.0, 42 + tseq * 1009);
+  thoughtVerdict(`LOOP 1/3 DONE | ${l1.nTok} tok @ ${l1.tokS.toFixed(1)} tok/s`);
+  emitEvent({
+    ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 0,
+    win: 1, comp: 1, rep: 0, tok: l1.nTok, tok_s: l1.tokS, pred: "LOOP1-AUDIT", gold: "REGRET-FIX", lp: 0,
+  });
+
+  thoughtStart(
+    `REGRET-RSI #${tseq} LOOP 2/3 COUNTERFACTUAL FIRST-TRY [rho=${regretRho.toFixed(2)}]`,
+    opts.failedAttempt.slice(0, 320)
+  );
+  const l2 = await generateSlot1(l1Prompt, 768, 0.72, 42 + tseq * 1009 + 1);
+  thoughtVerdict(`LOOP 2/3 DONE | ${l2.nTok} tok @ ${l2.tokS.toFixed(1)} tok/s`);
+  emitEvent({
+    ev: "rollout", gen: tseq - 1, regime: "GPU", id: `reg_t${tseq}`, s: 1,
+    win: 1, comp: 1, rep: 0, tok: l2.nTok, tok_s: l2.tokS, pred: "LOOP2-ALT", gold: "REGRET-FIX", lp: 0,
+  });
+
+  thoughtStart(
+    `REGRET-RSI #${tseq} LOOP 3/3 REGRET SYNTHESIS (TRAINING) [rho=${regretRho.toFixed(2)}]`,
+    `Synthesizing exact first-try rule from Loop 1 + Loop 2 to eliminate this failure.`
   );
   const synthPrompt =
     `<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>` +
-    `<|message_user|><|content_text|>REGRET-DRIVEN RECURSIVE SELF-IMPROVEMENT (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
-    `Reflect deeply on WHY you made this mistake, what regret it caused, and synthesize the exact verified rule and fix so you NEVER repeat it.\n` +
-    `[Task Goal]\n${opts.taskGoal.slice(0, 550)}\n\n` +
-    `[Your Mistake / Cause of Regret]\n${opts.failedAttempt.slice(0, 700)}\n\n` +
-    `[Tool-Verified Fix & Proof]\n${opts.verifiedSolution.slice(0, 800)}\n${opts.verificationEvidence.slice(0, 450)}\n\n` +
-    `Output: (1) Exact root cause of your regret, (2) Concrete verification habit to prevent recurrence, (3) Verified solution.<|end_message|>`;
+    `<|message_user|><|content_text|>LOOP 3/3 REGRET-MINIMIZING SYNTHESIS (MISTAKE REGRET rho=${regretRho.toFixed(2)}).\n` +
+    `Combine Loop 1 and Loop 2 below into ONE strictly accurate first-try reasoning rule and exact next action so you NEVER make this failure again.\n` +
+    `[Task Goal]\n${opts.taskGoal.slice(0, 450)}\n\n` +
+    `[Failed Attempt & Error]\n${opts.failedAttempt.slice(0, 600)}\n\n` +
+    `[Loop 1 Diagnosis]\n${l1.text.slice(0, 700)}\n\n` +
+    `[Loop 2 Counterfactual]\n${l2.text.slice(0, 700)}\n\n` +
+    `${opts.verifiedSolution ? `[Additional Recovery Evidence]\n${opts.verifiedSolution.slice(0, 450)}\n\n` : ""}` +
+    `Output: (1) Why the first try failed, (2) Exact rule to get it right on the FIRST try, (3) Exact corrected action.<|end_message|>`;
 
-  const synth = await generateSlot1(synthPrompt, 768, 0.25, 42 + tseq * 1009);
-  thoughtVerdict(`REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
+  const synth = await generateSlot1(synthPrompt, 768, 0.25, 42 + tseq * 1009 + 2);
+  thoughtVerdict(`LOOP 3/3 REGRET SYNTHESIS DONE (rho=${regretRho.toFixed(2)}) | ${synth.nTok} tok @ ${synth.tokS.toFixed(1)} tok/s`);
   emitEvent({
     ev: "rollout", gen: tseq - 1, regime: "REGRET-L3", id: `reg_t${tseq}`, s: 2,
-    win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "REGRET-FIX", gold: "REGRET-FIX", lp: 0,
+    win: 1, comp: 1, rep: 0, tok: synth.nTok, tok_s: synth.tokS, pred: "LOOP3-SYNTH", gold: "REGRET-FIX", lp: 0,
   });
 
   // Build primary regret group + up to 2 recent resolved regret replay anchors (prevents forgetting!)
@@ -812,24 +847,25 @@ export default function rsiExtension(pi: any) {
     }
   }
 
-  async function maybeResolveOpenRegretsNow(trigger: string): Promise<void> {
+  async function triggerImmediateFailureRsi(trigger: string): Promise<void> {
     if (trainingInFlight) return;
     const openRegrets = regretLedger.filter((r) => !r.resolved);
-    if (openRegrets.length === 0 || passedThisRun.length === 0) return;
-    const pass = passedThisRun[passedThisRun.length - 1];
-    const target = [...openRegrets]
-      .filter((r) => r.ts <= pass.ts)
-      .sort((a, b) => b.regretScore - a.regretScore || b.ts - a.ts)[0];
+    if (openRegrets.length === 0) return;
+    // Immediately take over on the highest-regret unresolved failure RIGHT NOW (do NOT wait for Turn 2!)
+    const target = [...openRegrets].sort((a, b) => b.regretScore - a.regretScore || b.ts - a.ts)[0];
     if (!target) return;
 
+    const latestPass = passedThisRun.length > 0 ? passedThisRun[passedThisRun.length - 1] : null;
     trainingInFlight = true;
     try {
       await runRegretDrivenWeightUpdate({
         source: trigger,
-        taskGoal: target.taskGoal || lastPrompt || "Resolve prior tool/policy regret",
+        taskGoal: target.taskGoal || lastPrompt || "Eliminate first-try tool failure",
         failedAttempt: `${target.errorOutput}\n${target.mistakeTrace}`,
-        verifiedSolution: `${pass.answer || lastAssistantAnswer}\n${pass.thinking || lastAssistantThinking}\n[Verified tool recovery: ${pass.summary.slice(0, 300)}]`,
-        verificationEvidence: `Resolved regret (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}) via ${pass.tool}: ${pass.summary.slice(0, 240)}`,
+        verifiedSolution: latestPass
+          ? `${latestPass.answer || lastAssistantAnswer}\n[Recovery tool: ${latestPass.summary.slice(0, 260)}]`
+          : `Avoid '${target.signature}' in ${target.sourceTool}; follow the exact error/policy guidance on the FIRST try.`,
+        verificationEvidence: `Immediate failure interception (${target.kind}:${target.signature}, rho=${target.regretScore.toFixed(2)}): ${target.errorOutput.slice(0, 240)}`,
         targetRegret: target,
       });
     } finally {
@@ -898,14 +934,15 @@ export default function rsiExtension(pi: any) {
         ingestToolOutcome(tr);
       }
     }
-    // Immediately adjust live VRAM weights BETWEEN turns (Slot 0 is 100% idle right here!)
-    // whenever a prior tool failure / policy block was just recovered by a passing tool call!
-    await maybeResolveOpenRegretsNow("AUTO-TURN-END-RECOVERY");
+    // IMMEDIATELY take over on Slot 1 RIGHT NOW if this turn had a tool failure / policy block!
+    // Slot 0 is 100% idle inside turn_end, so RSI reasons on the failure (3 loops), updates VRAM
+    // weights (+ async NVMe mirror), and hands control back BEFORE the next OMP turn even starts!
+    await triggerImmediateFailureRsi("IMMEDIATE-FAILURE-TAKEOVER");
   });
 
-  // 4. Final catch-all at agent_end for any remaining resolved regrets
+  // 4. Final catch-all at agent_end for any remaining unresolved regrets
   pi.on("agent_end", async () => {
-    await maybeResolveOpenRegretsNow("AUTO-AGENT-END-RECOVERY");
+    await triggerImmediateFailureRsi("AGENT-END-REGRET-TAKEOVER");
   });
 
   // 5. Native Tool: `rsi_learn_and_commit` (resolves open regret & updates live VRAM + async NVMe)
