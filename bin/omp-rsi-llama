@@ -28,6 +28,44 @@ slot_dir="$root/runs/kv-slots"
 live_dir="$root/runs/live"
 export TMPDIR="$root/runs/tmp"
 
+# Fast-path single-window SSH session management (instant, skips server startup checks!)
+case "${1:-}" in
+  -a|--attach|attach)
+    export TMUX_TMPDIR="$root/runs/tmp"
+    tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
+    target="${2:-}"
+    if [[ -z "$target" ]]; then
+      target="$(tmux -L "$tmux_sock" list-sessions -F '#{session_activity} #{session_name}' 2>/dev/null | sort -rn | head -n1 | awk '{print $2}' || true)"
+    fi
+    if [[ -z "$target" ]]; then
+      echo "omp-rsi-llama: no active single-window sessions found. Run 'omp-rsi-llama' to start one." >&2
+      exit 1
+    fi
+    if [[ -n "${TMUX:-}" && "${TMUX}" == *"/${tmux_sock},"* ]]; then
+      exec tmux -L "$tmux_sock" switch-client -t "$target"
+    fi
+    exec tmux -L "$tmux_sock" attach-session -t "$target"
+    ;;
+  --ls|--sessions|sessions)
+    export TMUX_TMPDIR="$root/runs/tmp"
+    tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
+    tmux -L "$tmux_sock" list-sessions -F '#{session_name}  (#{session_windows}w, attached=#{session_attached}, created=#{t:session_created})' 2>/dev/null \
+      || { echo "omp-rsi-llama: no active single-window sessions." >&2; exit 0; }
+    exit 0
+    ;;
+  --kill-session)
+    export TMUX_TMPDIR="$root/runs/tmp"
+    tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
+    target="${2:-}"
+    if [[ -z "$target" ]]; then
+      echo "Usage: omp-rsi-llama --kill-session <session-name>" >&2
+      exit 2
+    fi
+    tmux -L "$tmux_sock" kill-session -t "$target"
+    exit 0
+    ;;
+esac
+
 [[ -x "$server" ]] || { echo "omp-rsi-llama: missing llama-server at $server" >&2; exit 1; }
 [[ -f "$base_model" ]] || { echo "omp-rsi-llama: missing immutable baseline model at $base_model" >&2; exit 1; }
 [[ -x "$root/bin/rsi-dashboard" && -x "$root/bin/gguf-apply-delta" ]] || "$root/src/build.sh"
@@ -355,7 +393,7 @@ if (( use_single_window == 1 )); then
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-left-length 36
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-right-length 96
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-left " #[fg=colour45,bold]OMP-RSI-LLAMA#[default] │ "
-  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-right " #[fg=colour82]F2#[default]:Pane  #[fg=colour82]F3#[default]:Zoom  #[fg=colour245]Click/Drag  Ctrl-b d:Detach "
+  tmux -L "$tmux_sock" set-option -t "$tmux_sess" status-right " #[fg=colour82]F2#[default]:Pane  #[fg=colour82]F3#[default]:Zoom  #[fg=colour245]Ctrl-b d:Detach  omp-rsi-llama -a:Reattach "
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" window-status-format ""
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" window-status-current-format ""
   tmux -L "$tmux_sock" bind-key -n F2 select-pane -t :.+
