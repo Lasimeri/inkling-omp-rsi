@@ -57,7 +57,7 @@ struct Portfolio {
 
 fn fmt_px(px: f64) -> String {
     if px.abs() < 1.0 {
-        format!("{:.5}", px)
+        format!("{:.6}", px)
     } else if px.abs() < 10.0 {
         format!("{:.4}", px)
     } else {
@@ -392,6 +392,43 @@ fn extract_first_array_num(block: &str, key: &str) -> Option<f64> {
 }
 
 fn fetch_live_market(sym: &str) -> Option<MarketSnap> {
+    // Primary: OKX global HFT orderbook ticker (sub-second live bid/ask mid-price updates even on ALGO!)
+    let okx_inst = match sym {
+        "ALGO" => "ALGO-USDT",
+        "ETH" => "ETH-USDT",
+        "SOL" => "SOL-USDT",
+        _ => "BTC-USDT",
+    };
+    let okx_url = format!("https://www.okx.com/api/v5/market/ticker?instId={}", okx_inst);
+    if let Some(raw) = curl_get(&okx_url, "4") {
+        let last = json_num_after(&raw, "last").unwrap_or(0.0);
+        let bid = json_num_after(&raw, "bidPx").unwrap_or(last);
+        let ask = json_num_after(&raw, "askPx").unwrap_or(last);
+        if bid > 1e-6 && ask > 1e-6 {
+            let mid = 0.5 * (bid + ask);
+            // Also fetch live BTC-USDT cross-asset reference tick when trading altcoins
+            let ref_btc = if sym != "BTC" {
+                curl_get("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT", "3")
+                    .and_then(|r| {
+                        let b = json_num_after(&r, "bidPx")?;
+                        let a = json_num_after(&r, "askPx")?;
+                        Some(0.5 * (b + a))
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            return Some(MarketSnap {
+                btc_last: mid,
+                btc_bid: bid,
+                btc_ask: ask,
+                eth_last: ref_btc,
+                sol_last: 0.0,
+                source: String::from("okx-mid"),
+            });
+        }
+    }
+    // Secondary: Kraken live orderbook mid-price (bid+ask)/2
     let (k_pair, k_key, cb_prod) = match sym {
         "ALGO" => ("ALGOUSD,XBTUSD,ETHUSD", "\"ALGOUSD\"", "ALGO-USD"),
         "ETH" => ("ETHUSD,XBTUSD,SOLUSD", "\"XETHZUSD\"", "ETH-USD"),
@@ -399,7 +436,7 @@ fn fetch_live_market(sym: &str) -> Option<MarketSnap> {
         _ => ("XBTUSD,ETHUSD,SOLUSD", "\"XXBTZUSD\"", "BTC-USD"),
     };
     let k_url = format!("https://api.kraken.com/0/public/Ticker?pair={}", k_pair);
-    if let Some(raw) = curl_get(&k_url, "6") {
+    if let Some(raw) = curl_get(&k_url, "5") {
         if let Some(pos) = raw.find(k_key) {
             let blk = &raw[pos..];
             let last = extract_first_array_num(blk, "c").unwrap_or(0.0);
@@ -413,31 +450,32 @@ fn fetch_live_market(sym: &str) -> Option<MarketSnap> {
                 .find("\"XETHZUSD\"")
                 .and_then(|p| extract_first_array_num(&raw[p..], "c"))
                 .unwrap_or(0.0);
-            if last > 1e-6 {
+            if bid > 1e-6 && ask > 1e-6 {
                 return Some(MarketSnap {
-                    btc_last: last,
+                    btc_last: 0.5 * (bid + ask),
                     btc_bid: bid,
                     btc_ask: ask,
                     eth_last: ref1,
                     sol_last: ref2,
-                    source: String::from("kraken"),
+                    source: String::from("kraken-mid"),
                 });
             }
         }
     }
+    // Tertiary: Coinbase Exchange live orderbook mid-price
     let cb_url = format!("https://api.exchange.coinbase.com/products/{}/ticker", cb_prod);
-    if let Some(raw) = curl_get(&cb_url, "6") {
+    if let Some(raw) = curl_get(&cb_url, "5") {
         let last = json_num_after(&raw, "price").unwrap_or(0.0);
         let bid = json_num_after(&raw, "bid").unwrap_or(last);
         let ask = json_num_after(&raw, "ask").unwrap_or(last);
-        if last > 1e-6 {
+        if bid > 1e-6 && ask > 1e-6 {
             return Some(MarketSnap {
-                btc_last: last,
+                btc_last: 0.5 * (bid + ask),
                 btc_bid: bid,
                 btc_ask: ask,
                 eth_last: 0.0,
                 sol_last: 0.0,
-                source: String::from("coinbase"),
+                source: String::from("coinbase-mid"),
             });
         }
     }

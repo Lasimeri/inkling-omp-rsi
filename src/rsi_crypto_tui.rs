@@ -447,7 +447,7 @@ fn push_row(buf: &mut String, color: &str, text: &str, inner_w: usize, plain: bo
 
 fn fmt_px(px: f64) -> String {
     if px.abs() < 1.0 {
-        format!("{:>8.5}", px)
+        format!("{:>8.6}", px)
     } else if px.abs() < 10.0 {
         format!("{:>8.4}", px)
     } else {
