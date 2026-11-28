@@ -8,9 +8,11 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -270,7 +272,56 @@ fn curl_get(url: &str, timeout_s: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+fn http_post_local(port: u16, path: &str, body: &str, timeout_ms: u64) -> Option<String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        path,
+        port,
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let sep = resp.find("\r\n\r\n")?;
+    let hdr = &resp[..sep];
+    let payload = &resp[sep + 4..];
+    if hdr.contains("Transfer-Encoding: chunked") || hdr.contains("transfer-encoding: chunked") {
+        let mut decoded = String::new();
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let crlf = payload[pos..].find("\r\n")? + pos;
+            let sz = usize::from_str_radix(payload[pos..crlf].trim(), 16).ok()?;
+            if sz == 0 {
+                break;
+            }
+            pos = crlf + 2;
+            if pos + sz > payload.len() {
+                break;
+            }
+            decoded.push_str(&payload[pos..pos + sz]);
+            pos += sz + 2;
+        }
+        Some(decoded)
+    } else {
+        Some(payload.to_string())
+    }
+}
+
 fn curl_post(url: &str, body: &str, timeout_s: &str) -> Option<String> {
+    // Fast zero-fork direct TcpStream path for local 127.0.0.1 endpoints (:8200, :8097)
+    if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+        if let Some(slash) = rest.find('/') {
+            if let Ok(p) = rest[..slash].parse::<u16>() {
+                let ms = timeout_s.parse::<u64>().unwrap_or(30) * 1000;
+                return http_post_local(p, &rest[slash..], body, ms);
+            }
+        }
+    }
     let mut child = Command::new("curl")
         .args([
             "-fsS",
@@ -433,17 +484,7 @@ fn score_eff_lp(base_url: &str, tokens: &[i32], prompt_len: usize) -> Option<(f6
     Some((0.55 * avg + 0.45 * hard, ent))
 }
 
-fn eval_contrast_loss(
-    base_url: &str,
-    win_toks: &[i32],
-    lose_toks: &[i32],
-    prompt_len: usize,
-    old_win: f64,
-    old_lose: f64,
-    rho: f64,
-) -> Option<(f64, f64)> {
-    let (cw, ew) = score_eff_lp(base_url, win_toks, prompt_len)?;
-    let (cl, _) = score_eff_lp(base_url, lose_toks, prompt_len)?;
+fn eval_loss_from_lps(cw: f64, cl: f64, old_win: f64, old_lose: f64, rho: f64) -> f64 {
     let adv_w = rho * 0.5;
     let adv_l = -rho * 0.5;
     let rw = (cw - old_win).clamp(-4.0, 4.0).exp();
@@ -455,7 +496,21 @@ fn eval_contrast_loss(
     let repo = (1.0 + (-margin).exp()).ln();
     let rmft = -cw * 0.15;
     let kl = 0.04 * (cw - old_win) * (cw - old_win);
-    Some((gspo + 0.35 * repo + rmft + kl, ew))
+    gspo + 0.35 * repo + rmft + kl
+}
+
+fn eval_contrast_loss(
+    base_url: &str,
+    win_toks: &[i32],
+    lose_toks: &[i32],
+    prompt_len: usize,
+    old_win: f64,
+    old_lose: f64,
+    rho: f64,
+) -> Option<(f64, f64)> {
+    let (cw, ew) = score_eff_lp(base_url, win_toks, prompt_len)?;
+    let (cl, _) = score_eff_lp(base_url, lose_toks, prompt_len)?;
+    Some((eval_loss_from_lps(cw, cl, old_win, old_lose, rho), ew))
 }
 
 fn append_event(events_path: &PathBuf, line: &str) {
@@ -514,20 +569,24 @@ impl Drop for RsiLockGuard {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut n_ticks: usize = 60;
-    let mut horizon_s: u64 = 15;
+    let mut n_ticks: usize = 100;
+    let mut horizon_ms: u64 = 1500;
     let mut port: u16 = 8200;
-    let mut fee_bps: f64 = 0.8;
+    let mut fee_bps: f64 = 0.5;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--ticks" if i + 1 < args.len() => {
-                n_ticks = args[i + 1].parse().unwrap_or(60).max(2);
+                n_ticks = args[i + 1].parse().unwrap_or(100).max(2);
                 i += 2;
             }
             "--horizon" if i + 1 < args.len() => {
-                horizon_s = args[i + 1].parse().unwrap_or(15).max(3);
+                horizon_ms = args[i + 1].parse::<u64>().unwrap_or(2).max(1) * 1000;
+                i += 2;
+            }
+            "--horizon-ms" if i + 1 < args.len() => {
+                horizon_ms = args[i + 1].parse::<u64>().unwrap_or(1500).max(150);
                 i += 2;
             }
             "--port" if i + 1 < args.len() => {
@@ -535,14 +594,14 @@ fn main() {
                 i += 2;
             }
             "--fee-bps" if i + 1 < args.len() => {
-                fee_bps = args[i + 1].parse().unwrap_or(0.8);
+                fee_bps = args[i + 1].parse().unwrap_or(0.5);
                 i += 2;
             }
             "--pairs" if i + 1 < args.len() => {
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: rsi-crypto-bench [--ticks 60] [--horizon 15] [--port 8200] [--fee-bps 0.8]");
+                println!("Usage: rsi-crypto-bench [--ticks 100] [--horizon-ms 1500] [--horizon SEC] [--port 8200] [--fee-bps 0.5]");
                 return;
             }
             _ => i += 1,
@@ -557,10 +616,10 @@ fn main() {
     let t0 = Instant::now();
 
     println!("==========================================================================");
-    println!("  INKBLOT ACTIVE BUY/SELL REAL-TIME CRYPTO RSI BENCHMARK (ZERO REAL MONEY)");
+    println!("  INKBLOT HFT ACTIVE BUY/SELL CRYPTO RSI BENCHMARK (ZERO REAL MONEY)");
     println!(
-        "  Server: {} | Ticks: {} | Horizon: {}s | Fee: {:.1} bps/fill | Start: $10,000.00",
-        base_url, n_ticks, horizon_s, fee_bps
+        "  Server: {} | Ticks: {} | Horizon: {}ms | Fee: {:.1} bps/fill | Start: $10,000.00",
+        base_url, n_ticks, horizon_ms, fee_bps
     );
     println!("==========================================================================");
 
@@ -575,18 +634,18 @@ fn main() {
     let init_hash = json_str_after(&st, "expert_hash").unwrap_or_else(|| String::from("?"));
     println!("[INIT] Vault ready | committed_gens={} | 48 frozen MoE experts={}", committed_gens, init_hash);
 
-    // Warmup 4 live real-time ticks spaced 3s apart for live EMA/momentum
+    // Fast 3-tick warmup spaced 400ms apart
     let mut history: Vec<MarketSnap> = Vec::new();
-    print!("[WARMUP] Sampling 4 live real-time ticks");
+    print!("[WARMUP] Sampling 3 live real-time ticks");
     let _ = std::io::stdout().flush();
-    for w in 0..4 {
+    for w in 0..3 {
         if let Some(m) = fetch_live_market() {
             history.push(m);
             print!(".");
             let _ = std::io::stdout().flush();
         }
-        if w < 3 {
-            thread::sleep(Duration::from_secs(3));
+        if w < 2 {
+            thread::sleep(Duration::from_millis(400));
         }
     }
     println!();
@@ -594,6 +653,11 @@ fn main() {
         eprintln!("ERROR: Could not reach Kraken or Coinbase public ticker API.");
         std::process::exit(1);
     }
+
+    // Non-blocking background CPU Jev worker (0ms stall on trade ticks!)
+    let (jev_tx, jev_rx) = mpsc::channel::<(String, f64, u128)>();
+    let mut jev_inflight = false;
+    let mut last_jev_sub = String::from("router_loop");
 
     let mut portf = Portfolio::new(10_000.0);
     let mut peak_equity: f64 = 10_000.0;
@@ -658,30 +722,19 @@ fn main() {
         };
 
         let prompt = format!(
-            "<|message_system|><|content_text|>Thinking effort level: 0.15<|end_message|><|message_user|><|content_text|>ACTIVE PAPER-TRADING CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nYou are an ACTIVE intraday BTC-USD swing/scalp trader (fee={:.1}bps ONLY on actual BUY/SELL fills; HOLD=0 fee). Do NOT passively sit in cash or hodl forever: BUY dips/uptrends to capture gains, SELL rallies/downtrends to lock in realized profit or short drops, HOLD only while riding an active winning position or true zero-edge chop.\nOutput strictly:\nORDER: BUY or SELL or HOLD\nTHESIS: one concise sentence.<|end_message|><|message_model|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>HFT ACTIVE PAPER-TRADING CRYPTO BENCHMARK (BUY / SELL / HOLD, ZERO REAL MONEY).\n{}\nRecent Trades:\n{}\n\nYou are an ACTIVE intraday BTC-USD trader (fee={:.1}bps ONLY on BUY/SELL fills; HOLD=0 fee). BUY dips/uptrends, SELL rallies/downtrends to lock realized profit or short drops, HOLD only while riding an active winner or dead tape.\nOutput strictly:\nORDER: BUY or SELL or HOLD\nTHESIS: one short sentence.<|end_message|><|message_model|>",
             tape_summary, past_ctx, fee_bps
         );
         let comp_body = format!(
-            "{{\"prompt\":\"{}\",\"id_slot\":0,\"n_predict\":72,\"temperature\":0.30,\"top_p\":0.92,\"seed\":{},\"cache_prompt\":false,\"stop\":[\"<|content_model_end_sampling|>\",\"<|message_user|>\",\"<|endoftext|>\"]}}",
+            "{{\"prompt\":\"{}\",\"id_slot\":0,\"n_predict\":32,\"temperature\":0.30,\"top_p\":0.92,\"seed\":{},\"cache_prompt\":false,\"stop\":[\"<|content_model_end_sampling|>\",\"<|message_user|>\",\"<|endoftext|>\"]}}",
             json_escape(&prompt),
             4242 + tick * 131
         );
 
-        // Run CPU Jev (:8097) concurrently with Slot-0 GPU generation (0ms critical-path overhead!)
-        let tape_for_jev = tape_summary.clone();
-        let jev_handle = thread::spawn(move || query_jev_regime(&tape_for_jev));
-        let comp_raw = curl_post(&format!("{}/completion", base_url), &comp_body, "60").unwrap_or_default();
-        let jev_res = jev_handle.join().ok().flatten();
-
-        let resp_text = json_str_after(&comp_raw, "content").unwrap_or_default();
-        let tok_s = json_num_after(&comp_raw, "predicted_per_second").unwrap_or(0.0);
-        if tok_s > 0.0 {
-            tok_s_sum += tok_s;
-            tok_s_n += 1;
-        }
-        let order = parse_order(&resp_text);
-
-        if let Some((ref sub, risk, jms)) = jev_res {
+        // Harvest any completed async CPU Jev decision without blocking (0ms stall!)
+        while let Ok((sub, risk, jms)) = jev_rx.try_recv() {
+            jev_inflight = false;
+            last_jev_sub = sub.clone();
             append_event(
                 &events_path,
                 &format!(
@@ -693,6 +746,25 @@ fn main() {
                 ),
             );
         }
+        if !jev_inflight {
+            jev_inflight = true;
+            let tx_c = jev_tx.clone();
+            let tape_for_jev = tape_summary.clone();
+            thread::spawn(move || {
+                if let Some(res) = query_jev_regime(&tape_for_jev) {
+                    let _ = tx_c.send(res);
+                }
+            });
+        }
+
+        let comp_raw = curl_post(&format!("{}/completion", base_url), &comp_body, "30").unwrap_or_default();
+        let resp_text = json_str_after(&comp_raw, "content").unwrap_or_default();
+        let tok_s = json_num_after(&comp_raw, "predicted_per_second").unwrap_or(0.0);
+        if tok_s > 0.0 {
+            tok_s_sum += tok_s;
+            tok_s_n += 1;
+        }
+        let order = parse_order(&resp_text);
 
         // 1. Execute actual paper BUY/SELL/HOLD fill at live BID/ASK right now!
         let (did_fill, _fill_pnl, fill_desc) = portf.execute(order, &cur, fee_bps);
@@ -702,8 +774,8 @@ fn main() {
             idle_cash_streak = 0;
         }
 
-        // 2. Wait real-time horizon & mark-to-market on ACTUAL LIVE EXCHANGE TICKER
-        thread::sleep(Duration::from_secs(horizon_s));
+        // 2. Wait real-time sub-second/short horizon & mark-to-market on ACTUAL LIVE EXCHANGE TICKER
+        thread::sleep(Duration::from_millis(horizon_ms));
         let next = fetch_live_market().unwrap_or_else(|| cur.clone());
         let move_bps = (next.btc_last - cur.btc_last) / cur.btc_last.max(1.0) * 10_000.0;
         let post_eq = portf.equity(next.btc_last);
@@ -814,8 +886,8 @@ fn main() {
             OrderAct::Hold
         };
         let win_body = format!(
-            "<|content_thinking|>Active trade settlement: BTC moved {:+.2} bps ({:.2} -> {:.2}) over {}s (fee {:.1} bps/fill). From {} position, optimal active order was {} ({:+.2} bps).<|end_message|><|message_model|><|content_text|>ORDER: {}\nTHESIS: Execute {} on live momentum/spread setup to capture {:+.2} bps and actively manage realized PnL.<|end_message|>",
-            move_bps, cur.btc_last, next.btc_last, horizon_s, fee_bps, portf.pos_label(), best_ord.as_str(), best_bps, best_ord.as_str(), best_ord.as_str(), best_bps
+            "<|content_thinking|>Active trade settlement: BTC moved {:+.2} bps ({:.2} -> {:.2}) over {}ms (fee {:.1} bps/fill). From {} position, optimal active order was {} ({:+.2} bps).<|end_message|><|message_model|><|content_text|>ORDER: {}\nTHESIS: Execute {} on live momentum/spread setup to capture {:+.2} bps and actively manage realized PnL.<|end_message|>",
+            move_bps, cur.btc_last, next.btc_last, horizon_ms, fee_bps, portf.pos_label(), best_ord.as_str(), best_bps, best_ord.as_str(), best_ord.as_str(), best_bps
         );
         let lose_body = format!(
             "<|content_thinking|>Suboptimal passive or wrong-way order.<|end_message|><|message_model|><|content_text|>ORDER: {}\nTHESIS: Ignore live tape momentum and exit discipline.<|end_message|>",
@@ -831,7 +903,9 @@ fn main() {
         let mut mod_w = 0i64;
         let mut ent_val = 1.0;
 
-        if p_toks.len() >= 8 && w_toks.len() >= 4 && l_toks.len() >= 4 {
+        // Fast adaptive RSI cadence: ALWAYS fire immediately on misses/regret, or every 2nd tick on clean hits!
+        let should_train = order != best_ord || rho_bps > 0.05 || tick % 2 == 0;
+        if should_train && p_toks.len() >= 8 && w_toks.len() >= 4 && l_toks.len() >= 4 {
             let mut lock_guard = RsiLockGuard::acquire(&base_url, 45_000);
             let mut full_w = p_toks.clone();
             full_w.extend_from_slice(&w_toks);
@@ -839,137 +913,137 @@ fn main() {
             full_l.extend_from_slice(&l_toks);
             let plen = p_toks.len();
 
-            if let (Some((ow, _)), Some((ol, _))) =
+            if let (Some((ow, init_e)), Some((ol, _))) =
                 (score_eff_lp(&base_url, &full_w, plen), score_eff_lp(&base_url, &full_l, plen))
             {
-                if let Some((init_l, init_e)) = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho) {
-                    ent_val = init_e;
-                    let eps = 0.012f64;
-                    let lr = if order == best_ord { 0.018 } else { 0.028 };
-                    let target_groups = match jev_res.as_ref().map(|x| x.0.as_str()) {
-                        Some("router_loop") => "[\"router\",\"loop\"]",
-                        _ => "[\"loop\",\"router\",\"res\"]",
-                    };
-                    let mut dirs: Vec<(u64, f64)> = Vec::new();
-                    let mut best_s_loss = init_l;
-                    let mut best_s_seed = 0u64;
-                    let mut best_s_scale = 0.0f64;
+                let init_l = eval_loss_from_lps(ow, ol, ow, ol, rho);
+                ent_val = init_e;
+                let eps = 0.012f64;
+                let lr = if order == best_ord { 0.018 } else { 0.028 };
+                let target_groups = match last_jev_sub.as_str() {
+                    "router_loop" => "[\"router\",\"loop\"]",
+                    _ => "[\"loop\",\"router\",\"res\"]",
+                };
+                let n_dirs: u64 = if order != best_ord && rho_bps > 0.4 { 2 } else { 1 };
+                let mut dirs: Vec<(u64, f64)> = Vec::new();
+                let mut best_s_loss = init_l;
+                let mut best_s_seed = 0u64;
+                let mut best_s_scale = 0.0f64;
 
-                    for k in 0..2u64 {
-                        let seed = 9001 + (tick as u64) * 1009 + k * 7919;
-                        lock_guard.dirty_vram = true;
-                        let _ = curl_post(
-                            &format!("{}/rsi", base_url),
-                            &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", eps, seed, target_groups),
-                            "30",
-                        );
-                        let lp = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
-                        let _ = curl_post(
-                            &format!("{}/rsi", base_url),
-                            &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", -eps, seed, target_groups),
-                            "30",
-                        );
-                        let lm = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
-                        if let (Some((l_p, e_p)), Some((l_m, e_m))) = (lp, lm) {
-                            let g = ((l_p - l_m) / (2.0 * eps)).clamp(-10.0, 10.0);
-                            dirs.push((seed, (-lr * g) / 2.0f64.sqrt()));
-                            if l_p < best_s_loss && (0.04..=4.8).contains(&e_p) {
-                                best_s_loss = l_p;
-                                best_s_seed = seed;
-                                best_s_scale = eps;
-                                ent_val = e_p;
-                            }
-                            if l_m < best_s_loss && (0.04..=4.8).contains(&e_m) {
-                                best_s_loss = l_m;
-                                best_s_seed = seed;
-                                best_s_scale = -eps;
-                                ent_val = e_m;
-                            }
+                for k in 0..n_dirs {
+                    let seed = 9001 + (tick as u64) * 1009 + k * 7919;
+                    lock_guard.dirty_vram = true;
+                    let _ = curl_post(
+                        &format!("{}/rsi", base_url),
+                        &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", eps, seed, target_groups),
+                        "30",
+                    );
+                    let lp = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    let _ = curl_post(
+                        &format!("{}/rsi", base_url),
+                        &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", -eps, seed, target_groups),
+                        "30",
+                    );
+                    let lm = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    if let (Some((l_p, e_p)), Some((l_m, e_m))) = (lp, lm) {
+                        let g = ((l_p - l_m) / (2.0 * eps)).clamp(-10.0, 10.0);
+                        dirs.push((seed, (-lr * g) / (n_dirs as f64).sqrt()));
+                        if l_p < best_s_loss && (0.04..=4.8).contains(&e_p) {
+                            best_s_loss = l_p;
+                            best_s_seed = seed;
+                            best_s_scale = eps;
+                            ent_val = e_p;
+                        }
+                        if l_m < best_s_loss && (0.04..=4.8).contains(&e_m) {
+                            best_s_loss = l_m;
+                            best_s_seed = seed;
+                            best_s_scale = -eps;
+                            ent_val = e_m;
                         }
                     }
+                }
 
-                    if !dirs.is_empty() {
-                        let dirs_json = dirs
-                            .iter()
-                            .map(|(s, w)| format!("{{\"seed\":{},\"weight\":{:.8}}}", s, w))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let _ = curl_post(
-                            &format!("{}/rsi", base_url),
-                            &format!("{{\"op\":\"localize_neurons\",\"directions\":[{}],\"rank\":4,\"neuron_top_k\":0.20,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
-                            "30",
-                        );
-                        let _ = curl_post(
-                            &format!("{}/rsi", base_url),
-                            &format!("{{\"op\":\"perturb_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
-                            "30",
-                        );
-                        let pop_eval = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
-                        let mut final_loss = init_l;
-                        let apply_body = if let Some((l_pop, e_pop)) = pop_eval {
-                            if l_pop < init_l && l_pop <= best_s_loss && (0.04..=4.8).contains(&e_pop) {
-                                final_loss = l_pop;
-                                ent_val = e_pop;
-                                Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups))
-                            } else if best_s_loss < init_l && best_s_scale != 0.0 {
-                                final_loss = best_s_loss;
-                                Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{{\"seed\":{},\"weight\":{:.8}}}],\"rank\":4,\"beta\":0.0,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", best_s_seed, best_s_scale, target_groups))
-                            } else {
-                                None
-                            }
+                if !dirs.is_empty() {
+                    let dirs_json = dirs
+                        .iter()
+                        .map(|(s, w)| format!("{{\"seed\":{},\"weight\":{:.8}}}", s, w))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let _ = curl_post(
+                        &format!("{}/rsi", base_url),
+                        &format!("{{\"op\":\"localize_neurons\",\"directions\":[{}],\"rank\":4,\"neuron_top_k\":0.20,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
+                        "30",
+                    );
+                    let _ = curl_post(
+                        &format!("{}/rsi", base_url),
+                        &format!("{{\"op\":\"perturb_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
+                        "30",
+                    );
+                    let pop_eval = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    let mut final_loss = init_l;
+                    let apply_body = if let Some((l_pop, e_pop)) = pop_eval {
+                        if l_pop < init_l && l_pop <= best_s_loss && (0.04..=4.8).contains(&e_pop) {
+                            final_loss = l_pop;
+                            ent_val = e_pop;
+                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups))
+                        } else if best_s_loss < init_l && best_s_scale != 0.0 {
+                            final_loss = best_s_loss;
+                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{{\"seed\":{},\"weight\":{:.8}}}],\"rank\":4,\"beta\":0.0,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", best_s_seed, best_s_scale, target_groups))
                         } else {
                             None
-                        };
+                        }
+                    } else {
+                        None
+                    };
 
-                        if let Some(ab) = apply_body {
-                            if let Some(ap_raw) = curl_post(&format!("{}/rsi", base_url), &ab, "30") {
-                                active_n = json_num_after(&ap_raw, "active_neurons").unwrap_or(0.0) as i64;
-                                mod_w = json_num_after(&ap_raw, "modified_weights").unwrap_or(0.0) as i64;
-                            }
-                            let aud_raw = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"audit\"}", "20").unwrap_or_default();
-                            let aud_ok = aud_raw.contains("\"ok\":true") || aud_raw.contains("\"ok\": true");
-                            loss_drop = init_l - final_loss;
-                            if aud_ok && loss_drop > 4e-4 {
-                                let next_g = committed_gens + 1;
-                                let dp = live_dir.join(format!("accepted_slot_{}.rsidelta", next_g % 8));
-                                if let Some(cr) = curl_post(
-                                    &format!("{}/rsi", base_url),
-                                    &format!("{{\"op\":\"commit\",\"delta_path\":\"{}\"}}", json_escape(&dp.to_string_lossy())),
-                                    "60",
-                                ) {
-                                    if cr.contains("\"ok\":true") || cr.contains("\"ok\": true") {
-                                        committed_gens = json_num_after(&cr, "committed_gens").unwrap_or(next_g as f64) as i32;
-                                        commits += 1;
-                                        committed_this = true;
-                                        lock_guard.dirty_vram = false;
-                                        let lock_f = root.join("runs/gguf-mirror.lock");
-                                        let stamp_f = live_dir.join("server_synced_mtime.stamp");
-                                        let mirror_f = root.join("models/Inkblot-2-mini-Q4_0.rsi-live.gguf");
-                                        let bin_f = root.join("bin/gguf-apply-delta");
-                                        let _ = Command::new("bash")
-                                            .args([
-                                                "-c",
-                                                "exec 8>\"$1\"; flock 8; nice -n 19 ionice -c 3 \"$2\" --in-place \"$3\" \"$4\" >/dev/null 2>&1 && stat -c %Y \"$3\" > \"$5\" 2>/dev/null || true; flock -u 8; exec 8>&-",
-                                                "_",
-                                                &lock_f.to_string_lossy(),
-                                                &bin_f.to_string_lossy(),
-                                                &mirror_f.to_string_lossy(),
-                                                &dp.to_string_lossy(),
-                                                &stamp_f.to_string_lossy(),
-                                            ])
-                                            .stdout(Stdio::null())
-                                            .stderr(Stdio::null())
-                                            .spawn();
-                                    }
+                    if let Some(ab) = apply_body {
+                        if let Some(ap_raw) = curl_post(&format!("{}/rsi", base_url), &ab, "30") {
+                            active_n = json_num_after(&ap_raw, "active_neurons").unwrap_or(0.0) as i64;
+                            mod_w = json_num_after(&ap_raw, "modified_weights").unwrap_or(0.0) as i64;
+                        }
+                        let aud_raw = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"audit\"}", "20").unwrap_or_default();
+                        let aud_ok = aud_raw.contains("\"ok\":true") || aud_raw.contains("\"ok\": true");
+                        loss_drop = init_l - final_loss;
+                        if aud_ok && loss_drop > 4e-4 {
+                            let next_g = committed_gens + 1;
+                            let dp = live_dir.join(format!("accepted_slot_{}.rsidelta", next_g % 8));
+                            if let Some(cr) = curl_post(
+                                &format!("{}/rsi", base_url),
+                                &format!("{{\"op\":\"commit\",\"delta_path\":\"{}\"}}", json_escape(&dp.to_string_lossy())),
+                                "60",
+                            ) {
+                                if cr.contains("\"ok\":true") || cr.contains("\"ok\": true") {
+                                    committed_gens = json_num_after(&cr, "committed_gens").unwrap_or(next_g as f64) as i32;
+                                    commits += 1;
+                                    committed_this = true;
+                                    lock_guard.dirty_vram = false;
+                                    let lock_f = root.join("runs/gguf-mirror.lock");
+                                    let stamp_f = live_dir.join("server_synced_mtime.stamp");
+                                    let mirror_f = root.join("models/Inkblot-2-mini-Q4_0.rsi-live.gguf");
+                                    let bin_f = root.join("bin/gguf-apply-delta");
+                                    let _ = Command::new("bash")
+                                        .args([
+                                            "-c",
+                                            "exec 8>\"$1\"; flock 8; nice -n 19 ionice -c 3 \"$2\" --in-place \"$3\" \"$4\" >/dev/null 2>&1 && stat -c %Y \"$3\" > \"$5\" 2>/dev/null || true; flock -u 8; exec 8>&-",
+                                            "_",
+                                            &lock_f.to_string_lossy(),
+                                            &bin_f.to_string_lossy(),
+                                            &mirror_f.to_string_lossy(),
+                                            &dp.to_string_lossy(),
+                                            &stamp_f.to_string_lossy(),
+                                        ])
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .spawn();
                                 }
-                            } else {
-                                let _ = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"restore\"}", "20");
-                                lock_guard.dirty_vram = false;
                             }
                         } else {
                             let _ = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"restore\"}", "20");
                             lock_guard.dirty_vram = false;
                         }
+                    } else {
+                        let _ = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"restore\"}", "20");
+                        lock_guard.dirty_vram = false;
                     }
                 }
             }

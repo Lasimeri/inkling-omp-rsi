@@ -475,7 +475,7 @@ fn render_frame(
     push_row(&mut buf, "\x1b[1;37m", &title, inner_w, plain);
 
     let hw_line = format!(
-        ":8200 [{}] 2x200K Unified KV | JEV:{} | 3090Ti {:.1}/{:.1}G {}% {}W {}C | RAM {:.1}/{:.1}G | mmap:{}",
+        ":8200 [{}] 2x200K GPU-KV | JEV:{} | 3090Ti {:.1}/{:.1}G {}% {}W {}C | RAM {:.1}/{:.0}G | mmap:{}",
         if srv.up { "UP" } else { "DN" },
         if srv.jev_up { "CPU" } else { "OFF" },
         hw.vram_used_mb / 1024.0,
@@ -733,7 +733,7 @@ fn render_frame(
     buf.push_str(reset_c);
 
     if live_mode && !plain {
-        buf.push_str("  [LIVE 1s refresh | Ctrl+C to exit | Live Kraken/Coinbase Paper-Trading Telemetry]\x1b[K\n\x1b[J");
+        buf.push_str("  [LIVE 4 FPS | Ctrl+C to exit | Live Kraken/Coinbase Active BUY/SELL Paper-Trading]\x1b[K\n\x1b[J");
     }
     buf
 }
@@ -801,14 +801,18 @@ fn main() {
 
     let _screen = AltScreenGuard::enter();
     let mut tick_anim = 0usize;
+    let mut srv = poll_server(port);
+    let mut hw = poll_hw();
     loop {
         let trades = load_trades(&events_path);
-        let srv = poll_server(port);
-        let hw = poll_hw();
+        if tick_anim % 4 == 0 {
+            srv = poll_server(port);
+            hw = poll_hw();
+        }
         let frame = render_frame(&trades, &srv, &hw, width, tick_anim, false, true);
         print!("{}", frame);
         let _ = io::stdout().flush();
         tick_anim = tick_anim.wrapping_add(1);
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(250));
     }
 }
