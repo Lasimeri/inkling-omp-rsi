@@ -245,7 +245,7 @@ async function dumpWeights(phase: string, turnSeq: number): Promise<any> {
     wj.turn_seq = turnSeq;
     try {
       ensureLiveDir();
-      const tmp = WEIGHTS_PATH + ".tmp";
+      const tmp = `${WEIGHTS_PATH}.tmp.${process.pid}.${Date.now()}`;
       fs.writeFileSync(tmp, JSON.stringify(wj), "utf8");
       fs.renameSync(tmp, WEIGHTS_PATH);
     } catch {

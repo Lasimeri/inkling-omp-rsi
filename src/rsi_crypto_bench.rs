@@ -1193,7 +1193,13 @@ fn main() {
                         loss_drop = init_l - final_loss;
                         if aud_ok && loss_drop > 5e-4 {
                             let next_g = committed_gens + 1;
-                            let dp = live_dir.join(format!("accepted_slot_{}.rsidelta", next_g % 8));
+                            // Keep sandbox deltas out of `accepted_slot_*.rsidelta` so omp-rsi-llama NEVER flushes
+                            // benchmark weights into the user's coding GGUF unless --persist-gguf is explicitly set!
+                            let dp = if persist_gguf {
+                                live_dir.join(format!("accepted_slot_{}.rsidelta", next_g % 8))
+                            } else {
+                                live_dir.join(format!("bench_sandbox_slot_{}.rsidelta", next_g % 8))
+                            };
                             if let Some(cr) = curl_post(
                                 &format!("{}/rsi", base_url),
                                 &format!("{{\"op\":\"commit\",\"delta_path\":\"{}\"}}", json_escape(&dp.to_string_lossy())),
