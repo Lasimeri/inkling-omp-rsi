@@ -178,14 +178,16 @@ function enqueueAsyncDiskMirror(gen: number, tseq: number, deltaPath: string): v
   diskMirrorQueue = diskMirrorQueue.then(
     () =>
       new Promise<void>((resolve) => {
+        const syncStamp = path.join(LIVE_DIR, "server_synced_mtime.stamp");
         const script =
-          `if nice -n 19 ionice -c 3 "$1" --in-place "$2" "$3" >/dev/null 2>&1; then ok=1; else ok=0; fi; ` +
+          `if nice -n 19 ionice -c 3 "$1" --in-place "$2" "$3" >/dev/null 2>&1; then ` +
+          `ok=1; stat -c %Y "$2" > "$8" 2>/dev/null || true; else ok=0; fi; ` +
           `el=$(( ($(date +%s%3N) - $6) )); t_s=$(awk -v e="$el" 'BEGIN{printf "%.3f", e/1000.0}'); ` +
           `printf '{"ev":"disk_mirror","turn_seq":%s,"gen":%s,"ok":%s,"async":1,"gguf":"%s","t":%s}\\n' "$4" "$5" "$ok" "$2" "$t_s" >> "$7"; ` +
           `exit $(( ok == 1 ? 0 : 1 ))`;
         const child = spawn(
           "bash",
-          ["-c", script, "_", APPLY_DELTA_BIN, MIRROR_GGUF, deltaPath, String(tseq), String(gen), String(T0), EVENTS_PATH],
+          ["-c", script, "_", APPLY_DELTA_BIN, MIRROR_GGUF, deltaPath, String(tseq), String(gen), String(T0), EVENTS_PATH, syncStamp],
           { stdio: "ignore", detached: true }
         );
         child.unref();

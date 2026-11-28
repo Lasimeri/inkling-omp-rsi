@@ -38,9 +38,100 @@ fi
 [[ -f "$model" ]] || { echo "omp-rsi-llama: missing model at $model" >&2; exit 1; }
 touch "$live_dir/live_events.jsonl" "$live_dir/live_thought.stream" "$live_dir/regret_ledger.jsonl"
 
-# 1. Start or reuse the single GPU llama-server (:8200, 2x115K = 230K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
+# 0. Guarantee the live disk-mirror GGUF reflects the newest accepted delta on disk
+#    (flushes any un-mirrored accepted_gen*.rsidelta left by an interrupted async mirror!)
+target_ctx="${INKBLOT_OMP_CTX:-230400}"
+target_slot_ctx=$(( target_ctx / 2 ))
+sync_stamp="$live_dir/server_synced_mtime.stamp"
+boot_stamp="$live_dir/server_boot.stamp"
+
+if [[ "$model" == "$live_mirror" ]]; then
+  mirror_mtime="$(stat -c %Y "$live_mirror" 2>/dev/null || echo 0)"
+  pending_deltas=()
+  while IFS= read -r dfile; do
+    [[ -f "$dfile" ]] || continue
+    dm="$(stat -c %Y "$dfile" 2>/dev/null || echo 0)"
+    if (( dm > mirror_mtime + 1 )); then
+      pending_deltas+=("$dfile")
+    fi
+  done < <(ls -1v "$live_dir"/accepted_gen*.rsidelta 2>/dev/null || true)
+  if (( ${#pending_deltas[@]} > 0 )); then
+    echo "[omp-rsi-llama] Flushing ${#pending_deltas[@]} pending RSIDLT01 delta(s) into newest live GGUF..." >&2
+    for dfile in "${pending_deltas[@]}"; do
+      "$root/bin/gguf-apply-delta" --in-place "$live_mirror" "$dfile" >/dev/null
+    done
+    mirror_mtime="$(stat -c %Y "$live_mirror" 2>/dev/null || echo 0)"
+  fi
+fi
+
+# 1. Start or refresh the single GPU llama-server (:8200, 2x115K = 230K Q4_0 KV, Slot 0 OMP / Slot 1 RSI)
+#    Automatically reloads if running server is stale (older model mtime, rebuilt binary, or mismatched ctx/model).
+need_server_start=0
 if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x115K = 230K Q4_0 KV, 8 cores, mmap=0)..." >&2
+  need_server_start=1
+else
+  reload_reason=""
+  cur_srv_pid="$(pgrep -f "$root/bin/llama-server.*--port ${port}" | head -n1 || true)"
+  cur_model_real="$(readlink -f "$model")"
+  cur_bin_mtime="$(stat -c %Y "$(readlink -f "$server")" 2>/dev/null || echo 0)"
+  cur_model_mtime="$(stat -c %Y "$cur_model_real" 2>/dev/null || echo 0)"
+  synced_mtime="$(cat "$sync_stamp" 2>/dev/null | tr -dc '0-9' || echo 0)"
+  synced_mtime="${synced_mtime:-0}"
+  cur_slot_ctx="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/slots" 2>/dev/null | jq -r '.[0].n_ctx // 0' 2>/dev/null || echo 0)"
+
+  if [[ "${RSI_FORCE_RELOAD:-0}" == "1" ]]; then
+    reload_reason="RSI_FORCE_RELOAD=1"
+  elif (( cur_slot_ctx > 0 && cur_slot_ctx != target_slot_ctx )); then
+    reload_reason="slot n_ctx mismatch (running=${cur_slot_ctx}, wanted=${target_slot_ctx})"
+  elif [[ -n "$cur_srv_pid" && -r "/proc/${cur_srv_pid}/cmdline" ]]; then
+    cmd_str="$(tr '\0' ' ' < "/proc/${cur_srv_pid}/cmdline" 2>/dev/null || true)"
+    if [[ "$cmd_str" != *"$model"* && "$cmd_str" != *"$cur_model_real"* ]]; then
+      reload_reason="running server loaded different model path"
+    fi
+    if [[ -z "$reload_reason" && -f "$boot_stamp" ]]; then
+      boot_bin_m="$(awk -F= '$1=="bin_mtime"{print $2}' "$boot_stamp" 2>/dev/null || echo 0)"
+      boot_mod_m="$(awk -F= '$1=="model_mtime"{print $2}' "$boot_stamp" 2>/dev/null || echo 0)"
+      boot_pid="$(awk -F= '$1=="pid"{print $2}' "$boot_stamp" 2>/dev/null || echo 0)"
+      if [[ "$boot_pid" != "$cur_srv_pid" ]]; then
+        reload_reason="server started outside wrapper boot stamp"
+      elif (( cur_bin_mtime > ${boot_bin_m:-0} )); then
+        reload_reason="llama-server binary rebuilt"
+      elif (( cur_model_mtime > ${boot_mod_m:-0} && cur_model_mtime != synced_mtime )); then
+        reload_reason="newer model GGUF on disk (disk=${cur_model_mtime} vs boot=${boot_mod_m})"
+      fi
+    elif [[ -z "$reload_reason" ]]; then
+      reload_reason="missing server_boot.stamp (reloading newest model)"
+    fi
+  fi
+
+  if [[ -n "$reload_reason" ]]; then
+    srv_busy="$(curl -fsS --max-time 2 -X POST "http://127.0.0.1:${port}/rsi" -H "Content-Type: application/json" -d '{"op":"status"}' 2>/dev/null \
+      | jq -r 'if (.slot0_busy == true or .slot1_busy == true) then "yes" else "no" end' 2>/dev/null || echo "no")"
+    if [[ "$srv_busy" == "no" ]]; then
+      echo "[omp-rsi-llama] Reloading newest model on :${port} (${reload_reason})..." >&2
+      if [[ -n "$cur_srv_pid" ]]; then
+        kill "$cur_srv_pid" 2>/dev/null || true
+        for ((i=0; i<20; i++)); do
+          kill -0 "$cur_srv_pid" 2>/dev/null || break
+          sleep 0.5
+        done
+        if kill -0 "$cur_srv_pid" 2>/dev/null; then
+          kill -9 "$cur_srv_pid" 2>/dev/null || true
+          sleep 1
+        fi
+      fi
+      need_server_start=1
+    else
+      echo "[omp-rsi-llama] Notice: :${port} busy (${reload_reason}); reusing active live server to avoid interrupting in-flight turn." >&2
+    fi
+  fi
+fi
+
+if (( need_server_start == 1 )); then
+  model_mtime_now="$(stat -c %Y "$(readlink -f "$model")" 2>/dev/null || echo 0)"
+  model_ts_human="$(date -d "@${model_mtime_now}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$model_mtime_now")"
+  echo "[omp-rsi-llama] Starting single-model GPU server (:${port}, 2x115K = ${target_ctx} Q4_0 KV, 8 cores, mmap=0)..." >&2
+  echo "[omp-rsi-llama] Loading newest model: $(basename "$model") (mtime ${model_ts_human})" >&2
   exec 9>"$root/runs/llama-start.lock"
   flock 9
   if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
@@ -63,7 +154,7 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; t
       --n-gpu-layers 999 \
       "${moe_ot[@]}" \
       --load-mode none \
-      --ctx-size "${INKBLOT_OMP_CTX:-230400}" \
+      --ctx-size "${target_ctx}" \
       --parallel 2 \
       --no-kv-unified \
       --cache-type-k q4_0 --cache-type-v q4_0 \
@@ -81,6 +172,10 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; t
       kill -0 "$server_pid" 2>/dev/null || { echo "omp-rsi-llama: llama-server failed; check $root/runs/llama-server.log" >&2; exit 1; }
       sleep 1
     done
+    bin_mtime_now="$(stat -c %Y "$(readlink -f "$server")" 2>/dev/null || echo 0)"
+    printf 'pid=%s\nbin_mtime=%s\nmodel_mtime=%s\nctx=%s\nmodel=%s\n' \
+      "$server_pid" "$bin_mtime_now" "$model_mtime_now" "$target_ctx" "$model" > "$boot_stamp"
+    printf '%s\n' "$model_mtime_now" > "$sync_stamp"
   fi
   flock -u 9
   exec 9>&-
