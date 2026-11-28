@@ -527,18 +527,49 @@ fn eval_loss_from_lps(cw: f64, cl: f64, old_win: f64, old_lose: f64, rho: f64) -
     gspo + 0.35 * repo + rmft + kl
 }
 
-fn eval_contrast_loss(
-    base_url: &str,
-    win_toks: &[i32],
-    lose_toks: &[i32],
-    prompt_len: usize,
-    old_win: f64,
-    old_lose: f64,
+#[derive(Clone)]
+struct ReplayAnchor {
+    full_w: Vec<i32>,
+    full_l: Vec<i32>,
+    plen: usize,
     rho: f64,
+}
+
+fn eval_multi_anchor_loss(
+    base_url: &str,
+    cur_w: &[i32],
+    cur_l: &[i32],
+    cur_plen: usize,
+    cur_ow: f64,
+    cur_ol: f64,
+    cur_rho: f64,
+    anchors: &[(ReplayAnchor, f64, f64)],
 ) -> Option<(f64, f64)> {
-    let (cw, ew) = score_eff_lp(base_url, win_toks, prompt_len)?;
-    let (cl, _) = score_eff_lp(base_url, lose_toks, prompt_len)?;
-    Some((eval_loss_from_lps(cw, cl, old_win, old_lose, rho), ew))
+    let (cw, ew) = score_eff_lp(base_url, cur_w, cur_plen)?;
+    let (cl, _) = score_eff_lp(base_url, cur_l, cur_plen)?;
+    let cur_loss = eval_loss_from_lps(cw, cl, cur_ow, cur_ol, cur_rho);
+    if anchors.is_empty() {
+        return Some((cur_loss, ew));
+    }
+    let mut anc_sum = 0.0;
+    let mut ent_sum = ew;
+    let mut anc_n = 0usize;
+    for (anc, a_ow, a_ol) in anchors {
+        if let (Some((acw, aew)), Some((acl, _))) = (
+            score_eff_lp(base_url, &anc.full_w, anc.plen),
+            score_eff_lp(base_url, &anc.full_l, anc.plen),
+        ) {
+            anc_sum += eval_loss_from_lps(acw, acl, *a_ow, *a_ol, anc.rho);
+            ent_sum += aew;
+            anc_n += 1;
+        }
+    }
+    if anc_n == 0 {
+        return Some((cur_loss, ew));
+    }
+    // 55% current mistake + 45% balanced opposite-regime replay anchors -> prevents whipsaw & forgetting!
+    let total_loss = 0.55 * cur_loss + 0.45 * (anc_sum / anc_n as f64);
+    Some((total_loss, ent_sum / (anc_n + 1) as f64))
 }
 
 fn append_event(events_path: &PathBuf, line: &str) {
@@ -706,6 +737,16 @@ fn main() {
     let mut tok_s_n: usize = 0;
     let mut idle_cash_streak: usize = 0;
     let mut recent_log: Vec<String> = Vec::new();
+    // Anti-Spiral Defense State:
+    // 1. Balanced 3-class replay anchors (slot 0=BUY, 1=SELL, 2=HOLD) prevent whipsaw & catastrophic forgetting
+    // 2. Post-commit performance canary auto-triggers `rollback_gen` + LR halving + cooldown on regression!
+    let mut class_anchors: [Option<ReplayAnchor>; 3] = [None, None, None];
+    let mut lr_mult: f64 = 1.0;
+    let mut cooldown_ticks: usize = 0;
+    let mut last_commit_tick: usize = 0;
+    let mut last_commit_eq: f64 = 10_000.0;
+    let mut post_commit_misses: usize = 0;
+    let mut rollbacks: usize = 0;
 
     for tick in 1..=n_ticks {
         let cur = match fetch_live_market() {
@@ -977,9 +1018,47 @@ fn main() {
         let mut mod_w = 0i64;
         let mut ent_val = 1.0;
 
-        // ONLY train RSI on genuine mistakes/regret (never reinforce passive HOLDs into mode collapse!)
-        // OR on genuinely profitable BUY/SELL executions!
-        let should_train = (order != best_ord && rho_bps > 0.15) || (did_fill && step_pnl_bps > 0.2);
+        // Anti-Spiral Defense #1: Post-Commit Regression Canary -> instant 20ms VRAM rollback_gen!
+        if last_commit_tick > 0 && tick > last_commit_tick && tick <= last_commit_tick + 4 {
+            if !hit {
+                post_commit_misses += 1;
+            }
+            let eq_delta_bps = (post_eq - last_commit_eq) / last_commit_eq.max(1.0) * 10_000.0;
+            if post_commit_misses >= 2 || eq_delta_bps < -1.0 {
+                let _lock = RsiLockGuard::acquire(&base_url, 15_000);
+                if let Some(rb) = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"rollback_gen\"}", "10") {
+                    if rb.contains("\"ok\":true") || rb.contains("\"ok\": true") {
+                        committed_gens = json_num_after(&rb, "committed_gens").unwrap_or((committed_gens - 1).max(0) as f64) as i32;
+                        rollbacks += 1;
+                        lr_mult = (lr_mult * 0.5).max(0.25);
+                        cooldown_ticks = 3;
+                        last_commit_tick = 0;
+                        post_commit_misses = 0;
+                        append_event(
+                            &events_path,
+                            &format!(
+                                "{{\"ev\":\"canary_rollback\",\"sig\":\"equity_spiral_{:+.2}bps\",\"gen\":{},\"rollbacks\":{},\"t\":{:.3}}}",
+                                eq_delta_bps, committed_gens, rollbacks, t0.elapsed().as_secs_f64()
+                            ),
+                        );
+                        println!(
+                            "[ANTI-SPIRAL CANARY] Post-commit regression ({:+.2}bps, misses>=2) -> ROLLED BACK 1 gen (now gen={}, RB={}, lr_mult={:.2}x, 3-tick cooldown)",
+                            eq_delta_bps, committed_gens, rollbacks, lr_mult
+                        );
+                    }
+                }
+            }
+        } else if hit && step_pnl_bps > 0.0 {
+            // Gently recover LR only on genuinely profitable winning ticks
+            lr_mult = (lr_mult + 0.08).min(1.0);
+        }
+
+        // Anti-Spiral Defense #2: Balanced 3-class replay anchors + tighter trust region + stronger Fisher EWC!
+        let should_train = cooldown_ticks == 0
+            && ((order != best_ord && rho_bps > 0.25) || (did_fill && step_pnl_bps > 0.35));
+        if cooldown_ticks > 0 {
+            cooldown_ticks -= 1;
+        }
         if should_train && p_toks.len() >= 8 && w_toks.len() >= 4 && l_toks.len() >= 4 {
             let mut lock_guard = RsiLockGuard::acquire(&base_url, 45_000);
             let mut full_w = p_toks.clone();
@@ -988,18 +1067,51 @@ fn main() {
             full_l.extend_from_slice(&l_toks);
             let plen = p_toks.len();
 
+            // Select up to 1 opposite-regime anchor so fixing SELL never breaks BUY (and vice versa!)
+            let best_cls = match best_ord {
+                OrderAct::Buy => 0,
+                OrderAct::Sell => 1,
+                OrderAct::Hold => 2,
+            };
+            let opp_cls = match best_ord {
+                OrderAct::Buy => 1,
+                OrderAct::Sell => 0,
+                OrderAct::Hold => if tick % 2 == 0 { 0 } else { 1 },
+            };
+            let mut scored_anchors: Vec<(ReplayAnchor, f64, f64)> = Vec::new();
+            if let Some(ref anc) = class_anchors[opp_cls] {
+                if let (Some((a_ow, _)), Some((a_ol, _))) = (
+                    score_eff_lp(&base_url, &anc.full_w, anc.plen),
+                    score_eff_lp(&base_url, &anc.full_l, anc.plen),
+                ) {
+                    scored_anchors.push((anc.clone(), a_ow, a_ol));
+                }
+            }
+
             if let (Some((ow, init_e)), Some((ol, _))) =
                 (score_eff_lp(&base_url, &full_w, plen), score_eff_lp(&base_url, &full_l, plen))
             {
-                let init_l = eval_loss_from_lps(ow, ol, ow, ol, rho);
+                let cur_init_l = eval_loss_from_lps(ow, ol, ow, ol, rho);
+                let init_l = if scored_anchors.is_empty() {
+                    cur_init_l
+                } else {
+                    let anc_init: f64 = scored_anchors
+                        .iter()
+                        .map(|(a, aow, aol)| eval_loss_from_lps(*aow, *aol, *aow, *aol, a.rho))
+                        .sum::<f64>()
+                        / scored_anchors.len() as f64;
+                    0.55 * cur_init_l + 0.45 * anc_init
+                };
                 ent_val = init_e;
-                let eps = 0.012f64;
-                let lr = if order == best_ord { 0.018 } else { 0.028 };
+                let eps = 0.010f64;
+                // Anti-Spiral Defense #3: Damped LR + tight max_rel=0.025 + stronger Fisher EWC=0.45 + cap 20%
+                let base_lr = if order == best_ord { 0.012 } else { 0.018 };
+                let lr = base_lr * lr_mult;
                 let target_groups = match last_jev_sub.as_str() {
                     "router_loop" => "[\"router\",\"loop\"]",
                     _ => "[\"loop\",\"router\",\"res\"]",
                 };
-                let n_dirs: u64 = if order != best_ord && rho_bps > 0.4 { 2 } else { 1 };
+                let n_dirs: u64 = if order != best_ord && rho_bps > 0.6 { 2 } else { 1 };
                 let mut dirs: Vec<(u64, f64)> = Vec::new();
                 let mut best_s_loss = init_l;
                 let mut best_s_seed = 0u64;
@@ -1013,23 +1125,23 @@ fn main() {
                         &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", eps, seed, target_groups),
                         "30",
                     );
-                    let lp = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    let lp = eval_multi_anchor_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho, &scored_anchors);
                     let _ = curl_post(
                         &format!("{}/rsi", base_url),
                         &format!("{{\"op\":\"perturb\",\"eps\":{},\"seed\":{},\"rank\":4,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", -eps, seed, target_groups),
                         "30",
                     );
-                    let lm = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    let lm = eval_multi_anchor_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho, &scored_anchors);
                     if let (Some((l_p, e_p)), Some((l_m, e_m))) = (lp, lm) {
-                        let g = ((l_p - l_m) / (2.0 * eps)).clamp(-10.0, 10.0);
+                        let g = ((l_p - l_m) / (2.0 * eps)).clamp(-8.0, 8.0);
                         dirs.push((seed, (-lr * g) / (n_dirs as f64).sqrt()));
-                        if l_p < best_s_loss && (0.04..=4.8).contains(&e_p) {
+                        if l_p < best_s_loss && (0.12..=4.2).contains(&e_p) {
                             best_s_loss = l_p;
                             best_s_seed = seed;
                             best_s_scale = eps;
                             ent_val = e_p;
                         }
-                        if l_m < best_s_loss && (0.04..=4.8).contains(&e_m) {
+                        if l_m < best_s_loss && (0.12..=4.2).contains(&e_m) {
                             best_s_loss = l_m;
                             best_s_seed = seed;
                             best_s_scale = -eps;
@@ -1046,24 +1158,24 @@ fn main() {
                         .join(",");
                     let _ = curl_post(
                         &format!("{}/rsi", base_url),
-                        &format!("{{\"op\":\"localize_neurons\",\"directions\":[{}],\"rank\":4,\"neuron_top_k\":0.20,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
+                        &format!("{{\"op\":\"localize_neurons\",\"directions\":[{}],\"rank\":4,\"neuron_top_k\":0.16,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
                         "30",
                     );
                     let _ = curl_post(
                         &format!("{}/rsi", base_url),
-                        &format!("{{\"op\":\"perturb_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
+                        &format!("{{\"op\":\"perturb_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.55,\"max_rel\":0.025,\"neuron_top_k\":0.16,\"weight_top_k\":0.30,\"ewc_scale\":0.45,\"max_cum_rel\":0.20,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups),
                         "30",
                     );
-                    let pop_eval = eval_contrast_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho);
+                    let pop_eval = eval_multi_anchor_loss(&base_url, &full_w, &full_l, plen, ow, ol, rho, &scored_anchors);
                     let mut final_loss = init_l;
                     let apply_body = if let Some((l_pop, e_pop)) = pop_eval {
-                        if l_pop < init_l && l_pop <= best_s_loss && (0.04..=4.8).contains(&e_pop) {
+                        if l_pop < init_l && l_pop <= best_s_loss && (0.12..=4.2).contains(&e_pop) {
                             final_loss = l_pop;
                             ent_val = e_pop;
-                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.65,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups))
+                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{}],\"rank\":4,\"beta\":0.55,\"max_rel\":0.025,\"neuron_top_k\":0.16,\"weight_top_k\":0.30,\"ewc_scale\":0.45,\"max_cum_rel\":0.20,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", dirs_json, target_groups))
                         } else if best_s_loss < init_l && best_s_scale != 0.0 {
                             final_loss = best_s_loss;
-                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{{\"seed\":{},\"weight\":{:.8}}}],\"rank\":4,\"beta\":0.0,\"max_rel\":0.05,\"neuron_top_k\":0.20,\"weight_top_k\":0.35,\"ewc_scale\":0.25,\"max_cum_rel\":0.30,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", best_s_seed, best_s_scale, target_groups))
+                            Some(format!("{{\"op\":\"apply_pop\",\"directions\":[{{\"seed\":{},\"weight\":{:.8}}}],\"rank\":4,\"beta\":0.0,\"max_rel\":0.025,\"neuron_top_k\":0.16,\"weight_top_k\":0.30,\"ewc_scale\":0.45,\"max_cum_rel\":0.20,\"use_hot_mask\":true,\"target_groups\":{},\"layer_min\":6,\"layer_max\":23}}", best_s_seed, best_s_scale, target_groups))
                         } else {
                             None
                         }
@@ -1079,7 +1191,7 @@ fn main() {
                         let aud_raw = curl_post(&format!("{}/rsi", base_url), "{\"op\":\"audit\"}", "20").unwrap_or_default();
                         let aud_ok = aud_raw.contains("\"ok\":true") || aud_raw.contains("\"ok\": true");
                         loss_drop = init_l - final_loss;
-                        if aud_ok && loss_drop > 4e-4 {
+                        if aud_ok && loss_drop > 5e-4 {
                             let next_g = committed_gens + 1;
                             let dp = live_dir.join(format!("accepted_slot_{}.rsidelta", next_g % 8));
                             if let Some(cr) = curl_post(
@@ -1091,7 +1203,17 @@ fn main() {
                                     committed_gens = json_num_after(&cr, "committed_gens").unwrap_or(next_g as f64) as i32;
                                     commits += 1;
                                     committed_this = true;
+                                    last_commit_tick = tick;
+                                    last_commit_eq = post_eq;
+                                    post_commit_misses = 0;
                                     lock_guard.dirty_vram = false;
+                                    // Store this high-signal exemplar in its class anchor slot for future anti-forgetting replay!
+                                    class_anchors[best_cls] = Some(ReplayAnchor {
+                                        full_w: full_w.clone(),
+                                        full_l: full_l.clone(),
+                                        plen,
+                                        rho: rho.min(1.2),
+                                    });
                                     // Sandbox benchmark in live VRAM by default so it never pollutes OMP coding weights on NVMe!
                                     if persist_gguf {
                                         let lock_f = root.join("runs/gguf-mirror.lock");

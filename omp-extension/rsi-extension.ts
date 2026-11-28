@@ -61,6 +61,7 @@ let lastAssistantThinking = "";
 let lastAssistantAnswer = "";
 let lastCommitTurnSeq = -1;
 let lastCommittedDeltaPath = "";
+let postCommitFailStreak = 0;
 let lrCooldownTurns = 0;
 let trainingInFlight = false;
 const seenToolCallIds = new Set<string>();
@@ -1222,6 +1223,7 @@ async function runRegretDrivenWeightUpdate(opts: {
         dirtyVram = false;
         committedGens = Number(cresp.committed_gens || nextGen);
         lastCommitTurnSeq = tseq;
+        postCommitFailStreak = 0;
         lastCommittedDeltaPath = dp;
         emitEvent({
           ev: "hotload", turn_seq: tseq, applied: editTensorsN, max_rel: mxrel,
@@ -1408,7 +1410,16 @@ export default function rsiExtension(pi: any) {
     const combinedOut = `${lastAssistantThinking}\n${lastAssistantAnswer}`.trim();
     const hasPendingFailure = turnNewRegretIds.length > 0;
     const degenSig = detectOutputDegeneracy(combinedOut);
-    if (degenSig && lastCommitTurnSeq === turnCounter && turnCounter > 0) {
+    if (hasPendingFailure && lastCommitTurnSeq > 0 && turnCounter - lastCommitTurnSeq <= 3) {
+      postCommitFailStreak++;
+    } else if (!hasPendingFailure) {
+      postCommitFailStreak = 0;
+    }
+    const spiralTrigger =
+      (degenSig && lastCommitTurnSeq === turnCounter && turnCounter > 0)
+        ? degenSig
+        : (postCommitFailStreak >= 2 && lastCommitTurnSeq > 0 ? `post_commit_fail_spiral_x${postCommitFailStreak}` : null);
+    if (spiralTrigger) {
       const rbLock = await postJson("/rsi", { op: "rsi_lock", timeout_ms: 12000 }, 5000);
       try {
         if (rbLock && rbLock.ok) {
@@ -1416,20 +1427,22 @@ export default function rsiExtension(pi: any) {
           const rb = await postRsiSafe({ op: "rollback_gen" }, 10000);
           if (rb && rb.ok) {
             committedGens = Number(rb.committed_gens || committedGens);
-            lrCooldownTurns = 3;
+            lrCooldownTurns = 4;
+            postCommitFailStreak = 0;
+            lastCommitTurnSeq = -1;
             if (lastCommittedDeltaPath) {
               enqueueAsyncDiskMirror(committedGens, turnCounter, lastCommittedDeltaPath, true);
               lastCommittedDeltaPath = "";
             }
-            emitEvent({ ev: "canary_rollback", sig: degenSig, gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
+            emitEvent({ ev: "canary_rollback", sig: spiralTrigger, gen: committedGens, rollbacks: Number(rb.rollback_count || 1) });
             await dumpWeights(`CANARY_ROLLBACK_GEN_${committedGens}`, turnCounter);
             const reg = recordRegret({
               kind: "tool_error",
               sourceTool: "self_canary",
-              signature: degenSig,
-              taskGoal: lastPrompt || "Avoid repetition/degeneracy collapse",
+              signature: spiralTrigger,
+              taskGoal: lastPrompt || "Prevent post-commit regression spiral",
               mistakeTrace: combinedOut.slice(0, 600),
-              errorOutput: `Canary detected output degeneracy (${degenSig}); auto-rolled back 1 gen (VRAM+NVMe).`,
+              errorOutput: `Anti-spiral canary triggered (${spiralTrigger}); auto-rolled back 1 gen (VRAM+NVMe) and activated 4-turn LR cooldown.`,
             });
             turnNewRegretIds.push(reg.id);
           }
