@@ -57,6 +57,7 @@ const POLLERR: i16 = 0x0008;
 const POLLHUP: i16 = 0x0010;
 const POLLNVAL: i16 = 0x0020;
 const SIGINT: i32 = 2;
+const SIGPIPE: i32 = 13;
 const SIGTERM: i32 = 15;
 const SIGWINCH: i32 = 28;
 const MAX_THOUGHT_BUF: usize = 131072; // 128 KiB buffer for 4,096-token traces
@@ -81,6 +82,8 @@ extern "C" fn on_sig(_sig: i32) {
 extern "C" fn on_winch(_sig: i32) {
     RESIZED.store(true, Ordering::SeqCst);
 }
+
+extern "C" fn on_ignore(_sig: i32) {}
 
 struct RawTerm {
     active: bool,
@@ -134,13 +137,16 @@ impl Drop for RawTerm {
 }
 
 fn term_size() -> (usize, usize) {
-    let mut ws = Winsize { ws_row: 44, ws_col: 156, ws_xpixel: 0, ws_ypixel: 0 };
+    let mut ws = Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     unsafe {
-        if ioctl(1, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col >= 40 && ws.ws_row >= 14 {
+        if ioctl(1, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            return (ws.ws_col as usize, ws.ws_row as usize);
+        }
+        if ioctl(0, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
             return (ws.ws_col as usize, ws.ws_row as usize);
         }
     }
-    (156, 44)
+    (120, 36)
 }
 
 fn poll_key(timeout_ms: i32) -> Option<u8> {
@@ -871,7 +877,7 @@ fn truncate_pad(s: &str, width: usize) -> String {
 }
 
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
-    let w = width.max(16);
+    let w = width.max(1);
     let mut lines = Vec::new();
     for raw_line in text.split('\n') {
         let clean: String = raw_line.chars().map(|c| if c == '\t' || c == '\r' { ' ' } else { c }).collect();
@@ -938,6 +944,15 @@ fn push_rule(buf: &mut String, left: &str, fill: &str, right: &str, inner_w: usi
     for _ in 0..inner_w { buf.push_str(fill); }
     buf.push_str(right);
     buf.push_str("\x1b[0m\x1b[K\r\n");
+}
+
+fn push_rule_final(buf: &mut String, left: &str, fill: &str, right: &str, inner_w: usize, oneshot: bool) {
+    buf.push_str("\x1b[0;36m");
+    buf.push_str(left);
+    for _ in 0..inner_w { buf.push_str(fill); }
+    buf.push_str(right);
+    buf.push_str("\x1b[0m\x1b[K");
+    if oneshot { buf.push_str("\r\n"); }
 }
 
 fn push_split_rule(buf: &mut String, left: &str, fill: &str, mid: &str, right: &str, lw: usize, rw: usize) {
@@ -1047,12 +1062,44 @@ fn render_all(
     oneshot: bool,
 ) {
     const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let total_w = cols.max(44);
-    let inner_w = total_w - 2;
-    let wide_aspect = total_w >= 116 && (total_w * 10) >= (rows * 20);
-    let layout_tag = if wide_aspect { "WIDE" } else { "TALL" };
     let mut buf = String::with_capacity(28672);
     if !oneshot { buf.push_str("\x1b[H"); }
+
+    // Ultra-small / tiny pane fallback (e.g. during rapid window resize or split down to <26 cols or <11 rows):
+    // NEVER panic, NEVER lie about pane size, NEVER wrap or scroll off-screen!
+    if cols < 26 || rows < 11 {
+        let w = cols.max(1);
+        let sp = if th.streaming { SPIN[tick % SPIN.len()] } else { '●' };
+        let mini_lines = [
+            ("\x1b[1;37m", format!("{} RSI :8200 [{}] {}x{}", sp, if srv_up { "UP" } else { "DN" }, cols, rows)),
+            ("\x1b[0;32m", format!("G:{} T:{} M:{} 48MoE:0%", ws.committed_gens, mon.turns_seen, mon.mistakes_seen)),
+            ("\x1b[1;33m", format!("ST: {}", mon.turn_state)),
+            ("\x1b[0;36m", format!("GPU {:.1}/{:.1}G {}% {}W", gpu.0 / 1024.0, gpu.1 / 1024.0, gpu.2, gpu.3)),
+            ("\x1b[1;35m", format!("dW max {:.2}% | JEV:{}", ws.max_cum_rel.max(ws.max_trial_rel) * 100.0, if jev_up { "CPU" } else { "OFF" })),
+            ("\x1b[0;37m", format!("TH: {}", th.header)),
+            ("\x1b[0;90m", String::from("Widen pane for full deck")),
+        ];
+        let show = rows.max(1).min(mini_lines.len());
+        for i in 0..show {
+            let (col, ref txt) = mini_lines[i];
+            buf.push_str(col);
+            buf.push_str(&truncate_pad(txt, w));
+            buf.push_str("\x1b[0m\x1b[K");
+            if i + 1 < show || oneshot {
+                buf.push_str("\r\n");
+            }
+        }
+        if !oneshot { buf.push_str("\x1b[J"); }
+        let mut out = io::stdout();
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+        return;
+    }
+
+    let total_w = cols;
+    let inner_w = total_w - 2;
+    let wide_aspect = total_w >= 116 && rows >= 18 && (total_w * 10) >= (rows * 20);
+    let layout_tag = if wide_aspect { "WIDE" } else if rows < 20 { "MINI" } else { "TALL" };
 
     // === UNIFIED TOP COMMAND BAR (ALWAYS VISIBLE, DYNAMIC TO WINDOW SIZE & ASPECT RATIO) ===
     push_rule(&mut buf, "╔", "═", "╗", inner_w);
@@ -1091,8 +1138,10 @@ fn render_all(
         push_row(&mut buf, "\x1b[1;33m", &summary, inner_w);
     }
 
+    // Exact line accounting so total emitted lines == rows (zero vertical overflow, zero scrolling off top!):
+    //   Top border (1) + Title (1) + HW (1) + optional Summary (0|1) + Body Top Rule (1) + Body Bottom Rule (1) + Keys (1) + Bottom Border (1)
     let hdr_overhead = if compact_hdr { 7 } else { 8 };
-    let body_rows = rows.saturating_sub(hdr_overhead).max(8);
+    let body_rows = rows.saturating_sub(hdr_overhead).max(3);
     let (l_tot, l_chg, l_max, g_stats) = layer_and_group_stats(ws);
     let wlist = filtered_sorted(ws, filter, sort);
 
@@ -1215,67 +1264,147 @@ fn render_all(
             push_split_rule(&mut buf, "╠", "═", "╧", "╣", lw, rw);
         }
         ViewTab::AllInOne => {
-            // PORTRAIT / TALL / NARROW ASPECT RATIO: 3-Tier Vertical Stacked Layout
+            // PORTRAIT / TALL / NARROW / COMPACT ASPECT RATIO:
+            // Strictly bounded to EXACTLY `body_rows` lines with ZERO panicking clamps at ANY width/height!
             let cw = inner_w.saturating_sub(2);
             push_rule(&mut buf, "╠", "═", "╣", inner_w);
-            let hmap = build_heatmap(cw);
-            let feed_h = (body_rows / 4).clamp(3, 8);
-            let wgt_h = (body_rows / 3).clamp(hmap.len() + 3, 14);
-            let th_h = body_rows.saturating_sub(feed_h + wgt_h + 4).max(3);
+            let mut used = 0usize;
 
-            // Tier 1: Telemetry Feed
-            push_row(&mut buf, "\x1b[1;36m", &format!(
-                "1) TELEMETRY | GPU {:.1} t/s | Judge: {}", mon.last_tok_s, mon.judge_summary
-            ), inner_w);
-            let f_start = mon.feed.len().saturating_sub(feed_h - 1);
-            for i in 0..(feed_h - 1) {
-                if let Some(it) = mon.feed.get(f_start + i) { push_row(&mut buf, feed_color(it.color), &it.text, inner_w); }
-                else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
-            }
-
-            // Tier 2: Live Meta-Reasoning
-            push_rule(&mut buf, "╠", "─", "╣", inner_w);
-            push_row(&mut buf, "\x1b[1;35m", &format!(
-                "2) META-REASONING ({} B) | {} | {}", th.raw_body.len(), th.header, th.verdict
-            ), inner_w);
-            let (think, fin) = th.split_think_and_final();
-            let combined = if fin.is_empty() { think } else { format!("{}\n[FINAL] {}", think, fin) };
-            let wrapped = wrap_lines(&combined, cw);
-            let t_start = wrapped.len().saturating_sub(th_h);
-            for i in 0..th_h {
-                if let Some(l) = wrapped.get(t_start + i) { push_row(&mut buf, "\x1b[0;37m", l, inner_w); }
-                else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
-            }
-
-            // Tier 3: 24-Layer Weight Map + Top Changed Tensors
-            push_rule(&mut buf, "╠", "─", "╣", inner_w);
-            push_row(&mut buf, "\x1b[1;32m", &format!(
-                "3) VRAM WEIGHTS [{}] {} | Lp {}/{} Rt {}/{} Rs {}/{} Cv {}/{} MoE 0/48 [{}|{}]",
-                ws.source, ws.phase, g_stats[0].1, g_stats[0].0, g_stats[1].1, g_stats[1].0,
-                g_stats[2].1, g_stats[2].0, g_stats[3].1, g_stats[3].0, filter.label(), sort.label()
-            ), inner_w);
-            for (c, l) in &hmap {
-                push_row(&mut buf, c, l, inner_w);
-            }
-            let tbl_h = wgt_h.saturating_sub(hmap.len() + 1).max(2);
-            let max_sc = wlist.len().saturating_sub(tbl_h);
-            let sc = scroll.min(max_sc);
-            let nm_w = cw.saturating_sub(36).clamp(14, 44);
-            for i in 0..tbl_h {
-                if let Some(t) = wlist.get(sc + i) {
-                    let (st_l, col) = if t.trial_rel > 1e-7 { ("TRI", "\x1b[1;35m") }
-                        else if t.cum_rel > 1e-7 { ("CMT", "\x1b[1;32m") }
-                        else { ("BAS", "\x1b[0;90m") };
-                    let lyr = if t.layer >= 0 { format!("L{:02}", t.layer) } else { String::from("GLB") };
-                    let row = format!(
-                        "{} {} {:<4} {} {:5.2}% {:5.2}% {}",
-                        st_l, lyr, truncate_pad(&t.group, 4), truncate_pad(&t.name, nm_w),
-                        t.cum_rel * 100.0, t.trial_rel * 100.0, heatbar(t.cum_rel.max(t.trial_rel), 6)
-                    );
-                    push_row(&mut buf, col, &row, inner_w);
-                } else {
-                    push_row(&mut buf, "\x1b[0;90m", "", inner_w);
+            if body_rows < 13 {
+                // Ultra-compact stacked mode for short panes (rows = 11..19)
+                let feed_n = (body_rows / 2).max(1).min(body_rows.saturating_sub(2).max(1));
+                push_row(&mut buf, "\x1b[1;36m", &format!(
+                    "1) {} | G:{} T:{} M:{} | {:.1}t/s",
+                    mon.turn_state, ws.committed_gens, mon.turns_seen, mon.mistakes_seen, mon.last_tok_s
+                ), inner_w);
+                used += 1;
+                let f_lines = feed_n.saturating_sub(1);
+                let f_start = mon.feed.len().saturating_sub(f_lines);
+                for i in 0..f_lines {
+                    if used >= body_rows { break; }
+                    if let Some(it) = mon.feed.get(f_start + i) { push_row(&mut buf, feed_color(it.color), &it.text, inner_w); }
+                    else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
+                    used += 1;
                 }
+                if used < body_rows {
+                    push_row(&mut buf, "\x1b[1;35m", &format!("2) RSI: {} | {}", th.header, th.verdict), inner_w);
+                    used += 1;
+                }
+                let rem_for_th = body_rows.saturating_sub(used + 1);
+                let (think, fin) = th.split_think_and_final();
+                let combined = if fin.is_empty() { think } else { format!("{}\n[FINAL] {}", think, fin) };
+                let wrapped = wrap_lines(&combined, cw);
+                let t_start = wrapped.len().saturating_sub(rem_for_th);
+                for i in 0..rem_for_th {
+                    if used >= body_rows { break; }
+                    if let Some(l) = wrapped.get(t_start + i) { push_row(&mut buf, "\x1b[0;37m", l, inner_w); }
+                    else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
+                    used += 1;
+                }
+                if used < body_rows {
+                    push_row(&mut buf, "\x1b[1;32m", &format!(
+                        "3) WGT: Lp {}/{} Rt {}/{} Rs {}/{} Cv {}/{} | Max {:.2}% | MoE 0/48",
+                        g_stats[0].1, g_stats[0].0, g_stats[1].1, g_stats[1].0,
+                        g_stats[2].1, g_stats[2].0, g_stats[3].1, g_stats[3].0,
+                        ws.max_cum_rel.max(ws.max_trial_rel) * 100.0
+                    ), inner_w);
+                    used += 1;
+                }
+                while used < body_rows {
+                    push_row(&mut buf, "\x1b[0;90m", "", inner_w);
+                    used += 1;
+                }
+            } else {
+                // Full 3-tier vertical layout (panic-free exact budget summing strictly to body_rows!)
+                // Fixed structural lines inside body: 2 inner dividers + 3 tier headers = 5 lines
+                let content_budget = body_rows.saturating_sub(5);
+                let hmap = build_heatmap(cw);
+                let feed_lines = (content_budget / 4).max(2).min(7);
+                let max_wgt_content = content_budget.saturating_sub(feed_lines + 3).max(2);
+                let wgt_content = (content_budget / 3).max(3).min(13).min(max_wgt_content);
+                let th_lines = content_budget.saturating_sub(feed_lines + wgt_content).max(2);
+
+                // Tier 1: Telemetry Feed
+                push_row(&mut buf, "\x1b[1;36m", &format!(
+                    "1) TELEMETRY | GPU {:.1} t/s | Judge: {}", mon.last_tok_s, mon.judge_summary
+                ), inner_w);
+                used += 1;
+                let f_start = mon.feed.len().saturating_sub(feed_lines);
+                for i in 0..feed_lines {
+                    if used >= body_rows { break; }
+                    if let Some(it) = mon.feed.get(f_start + i) { push_row(&mut buf, feed_color(it.color), &it.text, inner_w); }
+                    else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
+                    used += 1;
+                }
+
+                // Tier 2: Live Meta-Reasoning
+                if used < body_rows {
+                    push_rule(&mut buf, "╠", "─", "╣", inner_w);
+                    used += 1;
+                }
+                if used < body_rows {
+                    push_row(&mut buf, "\x1b[1;35m", &format!(
+                        "2) META-REASONING ({} B) | {} | {}", th.raw_body.len(), th.header, th.verdict
+                    ), inner_w);
+                    used += 1;
+                }
+                let (think, fin) = th.split_think_and_final();
+                let combined = if fin.is_empty() { think } else { format!("{}\n[FINAL] {}", think, fin) };
+                let wrapped = wrap_lines(&combined, cw);
+                let t_start = wrapped.len().saturating_sub(th_lines);
+                for i in 0..th_lines {
+                    if used >= body_rows { break; }
+                    if let Some(l) = wrapped.get(t_start + i) { push_row(&mut buf, "\x1b[0;37m", l, inner_w); }
+                    else { push_row(&mut buf, "\x1b[0;90m", "", inner_w); }
+                    used += 1;
+                }
+
+                // Tier 3: 24-Layer Weight Map + Top Changed Tensors
+                if used < body_rows {
+                    push_rule(&mut buf, "╠", "─", "╣", inner_w);
+                    used += 1;
+                }
+                if used < body_rows {
+                    push_row(&mut buf, "\x1b[1;32m", &format!(
+                        "3) VRAM WEIGHTS [{}] {} | Lp {}/{} Rt {}/{} Rs {}/{} Cv {}/{} MoE 0/48 [{}|{}]",
+                        ws.source, ws.phase, g_stats[0].1, g_stats[0].0, g_stats[1].1, g_stats[1].0,
+                        g_stats[2].1, g_stats[2].0, g_stats[3].1, g_stats[3].0, filter.label(), sort.label()
+                    ), inner_w);
+                    used += 1;
+                }
+                let rem_wgt = body_rows.saturating_sub(used);
+                let hmap_show = if rem_wgt >= hmap.len() + 2 {
+                    hmap.len()
+                } else {
+                    rem_wgt.saturating_sub(1).min(hmap.len())
+                };
+                for (c, l) in hmap.iter().take(hmap_show) {
+                    if used >= body_rows { break; }
+                    push_row(&mut buf, c, l, inner_w);
+                    used += 1;
+                }
+                let tbl_h = body_rows.saturating_sub(used);
+                let max_sc = wlist.len().saturating_sub(tbl_h);
+                let sc = scroll.min(max_sc);
+                let nm_w = cw.saturating_sub(36).max(8).min(44);
+                for i in 0..tbl_h {
+                    if let Some(t) = wlist.get(sc + i) {
+                        let (st_l, col) = if t.trial_rel > 1e-7 { ("TRI", "\x1b[1;35m") }
+                            else if t.cum_rel > 1e-7 { ("CMT", "\x1b[1;32m") }
+                            else { ("BAS", "\x1b[0;90m") };
+                        let lyr = if t.layer >= 0 { format!("L{:02}", t.layer) } else { String::from("GLB") };
+                        let row = format!(
+                            "{} {} {:<4} {} {:5.2}% {:5.2}% {}",
+                            st_l, lyr, truncate_pad(&t.group, 4), truncate_pad(&t.name, nm_w),
+                            t.cum_rel * 100.0, t.trial_rel * 100.0, heatbar(t.cum_rel.max(t.trial_rel), 6)
+                        );
+                        push_row(&mut buf, col, &row, inner_w);
+                    } else {
+                        push_row(&mut buf, "\x1b[0;90m", "", inner_w);
+                    }
+                    used += 1;
+                }
+                let _ = used;
             }
             push_rule(&mut buf, "╠", "═", "╣", inner_w);
         }
@@ -1312,8 +1441,8 @@ fn render_all(
             let tl = wrap_lines(&think, cw);
             let fl = wrap_lines(&fin, cw);
             let avail = body_rows.saturating_sub(5);
-            let fh = (avail / 3).clamp(3, 9);
-            let th_h = avail.saturating_sub(fh + 2).max(4);
+            let fh = (avail / 3).max(1).min(9).min(avail.saturating_sub(1).max(1));
+            let th_h = avail.saturating_sub(fh).max(1);
             let max_sc = tl.len().saturating_sub(th_h);
             let eff_sc = scroll.min(max_sc);
             let start = max_sc.saturating_sub(eff_sc);
@@ -1357,7 +1486,7 @@ fn render_all(
                 "STATE  LYR GRP    TENSOR NAME                              PARAMS GEN CUM dW% TRI dW% MAX|dW| HEATBAR [{}|{}|{}/{}]",
                 filter.label(), sort.label(), wlist.len(), ws.tensors.len()
             ), inner_w);
-            let t_rows = body_rows.saturating_sub(8).max(4);
+            let t_rows = body_rows.saturating_sub(8).max(1);
             let max_sc = wlist.len().saturating_sub(t_rows);
             let sc = scroll.min(max_sc);
             for i in 0..t_rows {
@@ -1385,7 +1514,7 @@ fn render_all(
     push_row(&mut buf, "\x1b[0;37m",
         "Keys: [0] All-in-One [1] Monitor [2] Reasoning [3] Weights [Tab] Cycle | [j/k] Scroll [f] Filter [s] Sort [p] Pause [q] Quit",
         inner_w);
-    push_rule(&mut buf, "╚", "═", "╝", inner_w);
+    push_rule_final(&mut buf, "╚", "═", "╝", inner_w, oneshot);
     if !oneshot { buf.push_str("\x1b[J"); }
 
     let mut out = io::stdout();
@@ -1415,6 +1544,7 @@ fn main() {
     unsafe {
         signal(SIGINT, on_sig);
         signal(SIGTERM, on_sig);
+        signal(SIGPIPE, on_ignore);
         signal(SIGWINCH, on_winch);
     }
 
@@ -1440,6 +1570,8 @@ fn main() {
     let mut ram = (0.0, 62.7);
     let mut srv_up = false;
     let mut jev_up = false;
+    let mut prev_cols: usize = 0;
+    let mut prev_rows: usize = 0;
 
     while !STOP.load(Ordering::SeqCst) {
         if !paused {
@@ -1503,6 +1635,13 @@ fn main() {
         }
 
         let (cols, rows) = term_size();
+        if !oneshot && (RESIZED.swap(false, Ordering::SeqCst) || cols != prev_cols || rows != prev_rows) {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x1b[2J\x1b[H");
+            let _ = out.flush();
+            prev_cols = cols;
+            prev_rows = rows;
+        }
         render_all(
             &mon, &th, &ws, tab, filter, sort, paused, scroll, tick,
             srv_up, jev_up, gpu, ram, cols, rows, oneshot,
@@ -1534,11 +1673,6 @@ fn main() {
                 b'r' | b'R' => { ws = load_weights(&weights_path, port); last_poll = Instant::now(); }
                 _ => {}
             }
-        }
-        if RESIZED.swap(false, Ordering::SeqCst) {
-            let mut out = io::stdout();
-            let _ = out.write_all(b"\x1b[2J\x1b[H");
-            let _ = out.flush();
         }
     }
 }

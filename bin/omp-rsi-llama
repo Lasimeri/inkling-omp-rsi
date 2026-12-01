@@ -50,7 +50,8 @@ ensure_tmux_dashboard_pane() {
   n_panes="$(tmux -L "$sock" list-panes -t "${sess}:0" 2>/dev/null | wc -l | tr -dc '0-9' || echo 0)"
   if (( ${n_panes:-0} < 2 )); then
     local cols split_flag pct
-    cols="$(tput cols 2>/dev/null || echo 160)"
+    cols="$(tmux -L "$sock" display-message -p -t "${sess}:0" '#{window_width}' 2>/dev/null | tr -dc '0-9' || true)"
+    [[ -n "$cols" && "$cols" -gt 0 ]] || cols="$(tput cols 2>/dev/null || echo 160)"
     if (( cols >= 150 )); then
       split_flag="-h"; pct="${RSI_TUI_PCT:-44}%"
     else
@@ -520,6 +521,8 @@ if (( use_single_window == 1 )); then
   tmux -L "$tmux_sock" set-option -ga terminal-overrides ",*:RGB"
   tmux -L "$tmux_sock" set-option -sg escape-time 10
   tmux -L "$tmux_sock" set-option -g focus-events on
+  tmux -L "$tmux_sock" set-option -g window-size latest
+  tmux -L "$tmux_sock" set-window-option -g aggressive-resize on
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" mouse on
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" pane-border-style "fg=colour240"
   tmux -L "$tmux_sock" set-option -t "$tmux_sess" pane-active-border-style "fg=colour45"
