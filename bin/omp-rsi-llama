@@ -81,6 +81,14 @@ find_live_tmux_session() {
   tmux -L "$sock" list-sessions -F '#{session_activity} #{session_name}' 2>/dev/null | sort -rn | head -n1 | awk '{print $2}' || true
 }
 
+# Helper: guarantee TMUX_TMPDIR/tmux-<uid> has strict 0700 permissions (tmux rejects 0755 after moves/copies!)
+ensure_tmux_dir() {
+  export TMUX_TMPDIR="$root/runs/tmp"
+  local tdir="${TMUX_TMPDIR}/tmux-$(id -u)"
+  mkdir -p -m 0700 "$tdir"
+  chmod 0700 "$tdir" 2>/dev/null || true
+}
+
 # Fast-path single-window SSH session management (instant, skips server startup checks!)
 force_new_session="${RSI_NEW_SESSION:-0}"
 case "${1:-}" in
@@ -89,7 +97,7 @@ case "${1:-}" in
     shift
     ;;
   -a|--attach|attach)
-    export TMUX_TMPDIR="$root/runs/tmp"
+    ensure_tmux_dir
     tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
     target="${2:-}"
     if [[ -z "$target" ]]; then
@@ -106,14 +114,14 @@ case "${1:-}" in
     exec tmux -L "$tmux_sock" attach-session -t "$target"
     ;;
   --ls|--sessions|sessions)
-    export TMUX_TMPDIR="$root/runs/tmp"
+    ensure_tmux_dir
     tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
     tmux -L "$tmux_sock" list-sessions -F '#{session_name}  (#{session_windows}w, panes=#{window_panes}, attached=#{session_attached}, created=#{t:session_created})' 2>/dev/null \
       || { echo "omp-rsi-llama: no active single-window sessions." >&2; exit 0; }
     exit 0
     ;;
   --kill-session)
-    export TMUX_TMPDIR="$root/runs/tmp"
+    ensure_tmux_dir
     tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
     target="${2:-}"
     if [[ -z "$target" ]]; then
@@ -478,7 +486,7 @@ if (( use_single_window == 1 )); then
   fi
 
   # Case B: Fresh local terminal or SSH session -> dedicated single-window tmux cockpit (never /tmp!)
-  export TMUX_TMPDIR="$root/runs/tmp"
+  ensure_tmux_dir
   tmux_sock="${RSI_TMUX_SOCKET:-rsi}"
 
   # Default behavior: reattach to an existing live omp-rsi session (preserving BOTH omp & rsi-dashboard!)
