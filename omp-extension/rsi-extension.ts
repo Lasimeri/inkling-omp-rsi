@@ -32,6 +32,7 @@ const EVENTS_PATH = path.join(LIVE_DIR, "live_events.jsonl");
 const THOUGHT_PATH = path.join(LIVE_DIR, "live_thought.stream");
 const WEIGHTS_PATH = path.join(LIVE_DIR, "weights_state.json");
 const LEDGER_PATH = path.join(LIVE_DIR, "regret_ledger.jsonl");
+const STEER_PATH = path.join(LIVE_DIR, "rsi_steer.json");
 const MIRROR_GGUF = path.join(ROOT, "models", "Inkblot-2-mini-Q4_0.rsi-live.gguf");
 const APPLY_DELTA_BIN = path.join(ROOT, "bin", "gguf-apply-delta");
 const PORT = Number(process.env.INKBLOT_OMP_PORT || "8200");
@@ -110,6 +111,71 @@ interface PassTrace {
 let regretLedger: RegretEntry[] = [];
 let passedThisRun: PassTrace[] = [];
 let turnNewRegretIds: string[] = [];
+
+interface UserSteerConfig {
+  frozen: boolean;
+  subspace: string; // "auto" | "loop" | "router" | "router_loop" | "res" | "conv" | "all"
+  layerBand: string; // "auto" | "core" | "pre" | "post" | "all"
+  layerMin: number; // -1 = auto
+  layerMax: number; // -1 = auto
+  lrScale: number; // 0.25 .. 2.50
+  neuronTopK: number; // 0 = auto, else 0.05..1.0
+  directive: string;
+  trainNowSeq: number;
+}
+
+function readUserSteer(): UserSteerConfig {
+  const def: UserSteerConfig = {
+    frozen: false,
+    subspace: "auto",
+    layerBand: "auto",
+    layerMin: -1,
+    layerMax: -1,
+    lrScale: 1.0,
+    neuronTopK: 0,
+    directive: "",
+    trainNowSeq: 0,
+  };
+  try {
+    if (!fs.existsSync(STEER_PATH)) return def;
+    const raw = JSON.parse(fs.readFileSync(STEER_PATH, "utf8"));
+    if (!raw || typeof raw !== "object") return def;
+    return {
+      frozen: Boolean(raw.frozen),
+      subspace: typeof raw.subspace === "string" ? raw.subspace : "auto",
+      layerBand: typeof raw.layer_band === "string" ? raw.layer_band : "auto",
+      layerMin: typeof raw.layer_min === "number" ? raw.layer_min : -1,
+      layerMax: typeof raw.layer_max === "number" ? raw.layer_max : -1,
+      lrScale: typeof raw.lr_scale === "number" && raw.lr_scale > 0 ? Math.max(0.25, Math.min(2.5, raw.lr_scale)) : 1.0,
+      neuronTopK: typeof raw.neuron_top_k === "number" && raw.neuron_top_k > 0 ? Math.max(0.05, Math.min(1.0, raw.neuron_top_k)) : 0,
+      directive: typeof raw.directive === "string" ? raw.directive.trim() : "",
+      trainNowSeq: typeof raw.train_now_seq === "number" ? raw.train_now_seq : 0,
+    };
+  } catch {
+    return def;
+  }
+}
+
+function applyManualSteerToTarget(
+  steer: UserSteerConfig,
+  cur: { targetGroups: string[]; layerMin: number; layerMax: number; neuronTopK: number; weightTopK: number }
+): { targetGroups: string[]; layerMin: number; layerMax: number; neuronTopK: number; weightTopK: number } {
+  const out = { ...cur };
+  if (steer.subspace && steer.subspace !== "auto") {
+    if (steer.subspace === "router_loop") out.targetGroups = ["router", "loop"];
+    else if (steer.subspace === "all") out.targetGroups = ["all"];
+    else out.targetGroups = [steer.subspace];
+  }
+  if (steer.layerMin >= 0 && steer.layerMax >= steer.layerMin) {
+    out.layerMin = steer.layerMin;
+    out.layerMax = steer.layerMax;
+  }
+  if (steer.neuronTopK > 0) {
+    out.neuronTopK = steer.neuronTopK;
+    out.weightTopK = Math.max(steer.neuronTopK, Math.min(1.0, steer.neuronTopK * 1.4));
+  }
+  return out;
+}
 
 function ensureLiveDir(): void {
   fs.mkdirSync(LIVE_DIR, { recursive: true });
@@ -933,7 +999,22 @@ async function runRegretDrivenWeightUpdate(opts: {
   const zoStepsRun = Math.max(1, ZO_STEPS);
   const popK = Math.max(2, ZO_POP_K);
 
-  // Surgical architecture & neuron targeting (prioritizes L6..L17 integrated recurrent core!)
+  const userSteer = readUserSteer();
+  if (userSteer.frozen) {
+    if (opts.preAcquiredLock && opts.preAcquiredLock.ok) {
+      opts.preAcquiredLock.stopHeartbeat();
+      await postJson("/rsi", { op: "rsi_unlock" }, 5000);
+    }
+    emitEvent({ ev: "steer_frozen", turn_seq: tseq, source: opts.source });
+    return {
+      ok: true, committed: false, asyncDiskQueued: false, gen: committedGens,
+      regretRho, replayCount: 0, lossBefore: 0, lossAfter: 0, meanRelPct: 0, maxRelPct: 0,
+      activeNeurons: 0, modifiedWeights: 0,
+      expertHash: "", summary: "Weights FROZEN via RSI TUI [x] lock; skipped weight modification.",
+    };
+  }
+
+  // Surgical architecture & neuron targeting (prioritizes L6..L17 integrated recurrent core; manual TUI steer overrides!)
   const sigLow = (opts.targetRegret?.signature || opts.source || "").toLowerCase();
   let isPolicyOrRouting = sigLow.includes("policy") || sigLow.includes("blocked") || sigLow.includes("tool");
   let targetGroups = isCleanTurn ? ["loop", "router", "res"] : (isPolicyOrRouting ? ["router", "loop"] : ["all"]);
@@ -943,8 +1024,14 @@ async function runRegretDrivenWeightUpdate(opts: {
   let weightTopK = isCleanTurn ? 0.30 : (isPolicyOrRouting ? 0.40 : 0.35);
   const stepMaxRel = isCleanTurn ? 0.030 : MAX_REL;
   const ewcUse = isCleanTurn ? EWC_SCALE * 1.35 : EWC_SCALE;
-  const lrMult = (lrCooldownTurns > 0 ? 0.55 : 1.0) * (isCleanTurn ? 0.72 : 1.0);
+  const lrMult = (lrCooldownTurns > 0 ? 0.55 : 1.0) * (isCleanTurn ? 0.72 : 1.0) * userSteer.lrScale;
   if (lrCooldownTurns > 0) lrCooldownTurns--;
+  const steeredInit = applyManualSteerToTarget(userSteer, { targetGroups, layerMin, layerMax, neuronTopK, weightTopK });
+  targetGroups = steeredInit.targetGroups;
+  layerMin = steeredInit.layerMin;
+  layerMax = steeredInit.layerMax;
+  neuronTopK = steeredInit.neuronTopK;
+  weightTopK = steeredInit.weightTopK;
 
   // 1. Acquire or adopt rolling-heartbeat server-side Slot-0 synchrony lock BEFORE evals/ZO
   const lockSession = opts.preAcquiredLock || (await acquireLockWithHeartbeat(90000, 15000));
@@ -1017,17 +1104,21 @@ async function runRegretDrivenWeightUpdate(opts: {
     //    Evaluated 3 times through Inkblot-2-mini's NATIVE INTEGRATED LOOPING ARCHITECTURE
     //    (L6..L17 cross-pass memory gates: 1st Eval = 2 passes, 2nd Eval = 3 passes, 3rd Final Eval = 4 passes)
     //    with ZERO artificial token limits (n_predict: -1, natural EOS) and ZERO wall-clock caps!
+    const manualSteerBlock = userSteer.directive
+      ? `\n\n[USER MANUAL WEIGHT-STEERING DIRECTIVE -- HIGHEST PRIORITY]\n${userSteer.directive}\n` +
+        `Align your reasoning, rule distillation, and response strictly with this operator directive.\n`
+      : "";
     const evalPrompt = isCleanTurn
       ? `<|message_system|><|content_text|>Thinking effort level: 0.4<|end_message|>` +
         `<|message_user|><|content_text|>GENERAL RECURSIVE SELF-IMPROVEMENT (NATIVE INTEGRATED RECURRENCE).\n` +
-        `Review your just-completed OMP turn. Use as much reasoning as needed to produce an even sharper, strictly verified, zero-wasted-step engineering rule and response.\n` +
+        `Review your just-completed OMP turn. Use as much reasoning as needed to produce an even sharper, strictly verified, zero-wasted-step engineering rule and response.${manualSteerBlock}\n` +
         `[Task Goal]\n${opts.taskGoal}\n\n` +
         `[Original Turn]\n${opts.failedAttempt}\n\n` +
         `[Tool / Outcome Context]\n${opts.verificationEvidence}\n\n` +
         `Produce the strictly verified reasoning rule and optimal response.<|end_message|>`
       : `<|message_system|><|content_text|>Thinking effort level: 0.4<|end_message|>` +
         `<|message_user|><|content_text|>GENERAL RECURSIVE SELF-IMPROVEMENT -- MISTAKE REGRET DIAGNOSIS (rho=${regretRho.toFixed(2)}).\n` +
-        `Your previous turn failed inside OMP. Use as much reasoning as needed to diagnose the exact root cause, formulate the preventative first-try rule, and produce the strictly verified fix so this mistake never recurs.\n` +
+        `Your previous turn failed inside OMP. Use as much reasoning as needed to diagnose the exact root cause, formulate the preventative first-try rule, and produce the strictly verified fix so this mistake never recurs.${manualSteerBlock}\n` +
         `[Task Goal]\n${opts.taskGoal}\n\n` +
         `[Failed Attempt & Exact Error]\n${opts.failedAttempt}\n\n` +
         `[Observed Verification Evidence]\n${opts.verificationEvidence}\n\n` +
@@ -1210,6 +1301,14 @@ async function runRegretDrivenWeightUpdate(opts: {
         });
       }
     }
+
+    // Re-apply explicit human TUI steering AFTER Jev so manual operator overrides always win!
+    const steeredFinal = applyManualSteerToTarget(readUserSteer(), { targetGroups, layerMin, layerMax, neuronTopK, weightTopK });
+    targetGroups = steeredFinal.targetGroups;
+    layerMin = steeredFinal.layerMin;
+    layerMax = steeredFinal.layerMax;
+    neuronTopK = steeredFinal.neuronTopK;
+    weightTopK = steeredFinal.weightTopK;
 
     await waitForSlot0Idle(30000);
 
@@ -1622,6 +1721,48 @@ export default function rsiExtension(pi: any) {
       thoughtVerdict(`IDLE -- READY (gen=${committedGens}, ${openN} open regrets, ${resN} resolved lessons)`);
     }
   })();
+
+  // Live Manual TUI Steering Watcher: polls `runs/live/rsi_steer.json` so pressing [i]+Enter or [t]
+  // in `bin/rsi-dashboard` immediately triggers an unconstrained 3-Eval (2p->3p->4p) steered weight update!
+  let lastSeenTrainSeq = readUserSteer().trainNowSeq;
+  const steerPollTimer = setInterval(() => {
+    if (trainingInFlight) return;
+    const sc = readUserSteer();
+    if (sc.trainNowSeq > lastSeenTrainSeq) {
+      lastSeenTrainSeq = sc.trainNowSeq;
+      if (sc.frozen) {
+        emitEvent({ ev: "steer_frozen", turn_seq: turnCounter, source: "TUI-MANUAL-STEER" });
+        return;
+      }
+      void (async () => {
+        if (trainingInFlight) return;
+        const preLock = await acquireLockWithHeartbeat(90000, 15000);
+        if (!preLock.ok) return;
+        trainingInFlight = true;
+        const job = (async () => {
+          try {
+            const dirText = sc.directive || "Reinforce native tool-calling precision, concise engineering accuracy, and L6..L17 loop stability.";
+            await runRegretDrivenWeightUpdate({
+              source: "TUI-MANUAL-STEER",
+              taskGoal: lastPrompt || `Manual operator steering directive: ${dirText}`,
+              failedAttempt: lastAssistantAnswer
+                ? `Unsteered prior behavior before operator directive:\n${lastAssistantAnswer}`
+                : "Default unsteered behavior ignoring operator manual steering directive.",
+              verifiedSolution: dirText,
+              verificationEvidence: `Operator manual TUI steer (sub=${sc.subspace}, band=${sc.layerBand}, lr=${sc.lrScale.toFixed(2)}x, topK=${sc.neuronTopK || "auto"}): ${dirText}`,
+              turnMode: "regret",
+              preAcquiredLock: preLock,
+            });
+          } finally {
+            trainingInFlight = false;
+            activeRsiJob = null;
+          }
+        })();
+        activeRsiJob = job;
+      })();
+    }
+  }, 1000);
+  if (typeof (steerPollTimer as any).unref === "function") (steerPollTimer as any).unref();
 
   // Helper to ingest ANY tool result (from `tool_result` hook OR `turn_end.toolResults`,
   // catching pre-execution policy blocks like `Tool "bash" is blocked by tool policy`!)

@@ -177,12 +177,11 @@ fn tcp_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
 }
 
-fn fetch_weights_http(port: u16) -> Option<String> {
+fn post_rsi_http(port: u16, body: &str) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let body = "{\"op\":\"weights\"}";
     let req = format!(
         "POST /rsi HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         port, body.len(), body
@@ -208,6 +207,144 @@ fn fetch_weights_http(port: u16) -> Option<String> {
         Some(decoded)
     } else {
         Some(payload.to_string())
+    }
+}
+
+fn fetch_weights_http(port: u16) -> Option<String> {
+    post_rsi_http(port, "{\"op\":\"weights\"}")
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const SUBSPACE_KEYS: [&str; 7] = ["auto", "loop", "router", "router_loop", "res", "conv", "all"];
+const SUBSPACE_LBLS: [&str; 7] = ["AUTO", "LOOP", "RTR", "LP+RT", "RES", "CONV", "ALL"];
+const BAND_KEYS: [&str; 5] = ["auto", "core", "pre", "post", "all"];
+const BAND_LBLS: [&str; 5] = ["AUTO", "L06-17", "L00-05", "L18-23", "L00-23"];
+const TOPK_VALS: [f64; 6] = [0.0, 0.10, 0.20, 0.35, 0.60, 1.00];
+const TOPK_LBLS: [&str; 6] = ["AUTO", "10%", "20%", "35%", "60%", "100%"];
+
+struct SteerState {
+    frozen: bool,
+    subspace_idx: usize,
+    band_idx: usize,
+    lr_scale: f64,
+    topk_idx: usize,
+    directive: String,
+    train_now_seq: u64,
+    input_mode: bool,
+    input_buf: String,
+    status_msg: String,
+}
+
+impl SteerState {
+    fn new() -> Self {
+        Self {
+            frozen: false,
+            subspace_idx: 0,
+            band_idx: 0,
+            lr_scale: 1.0,
+            topk_idx: 0,
+            directive: String::new(),
+            train_now_seq: 0,
+            input_mode: false,
+            input_buf: String::new(),
+            status_msg: String::new(),
+        }
+    }
+
+    fn load(path: &str) -> Self {
+        let mut st = Self::new();
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Some(f) = json_num(&raw, "frozen") { st.frozen = f > 0.5; }
+            else if raw.contains("\"frozen\":true") { st.frozen = true; }
+            if let Some(sub) = json_str(&raw, "subspace") {
+                if let Some(idx) = SUBSPACE_KEYS.iter().position(|&k| k == sub) {
+                    st.subspace_idx = idx;
+                }
+            }
+            if let Some(b) = json_str(&raw, "layer_band") {
+                if let Some(idx) = BAND_KEYS.iter().position(|&k| k == b) {
+                    st.band_idx = idx;
+                }
+            }
+            if let Some(lr) = json_num(&raw, "lr_scale") {
+                st.lr_scale = lr.clamp(0.25, 2.50);
+            }
+            if let Some(nk) = json_num(&raw, "neuron_top_k") {
+                if nk <= 0.01 {
+                    st.topk_idx = 0;
+                } else {
+                    let mut best = 1usize;
+                    let mut best_d = 999.0f64;
+                    for (idx, &v) in TOPK_VALS.iter().enumerate().skip(1) {
+                        let d = (v - nk).abs();
+                        if d < best_d { best_d = d; best = idx; }
+                    }
+                    st.topk_idx = best;
+                }
+            }
+            if let Some(dir) = json_str(&raw, "directive") {
+                st.directive = dir;
+            }
+            if let Some(seq) = json_num(&raw, "train_now_seq") {
+                st.train_now_seq = seq.max(0.0) as u64;
+            }
+        }
+        st
+    }
+
+    fn save(&self, steer_path: &str, events_path: &str, reason: &str) {
+        let (lmin, lmax) = match BAND_KEYS[self.band_idx] {
+            "core" => (6, 17),
+            "pre" => (0, 5),
+            "post" => (18, 23),
+            "all" => (0, 23),
+            _ => (-1, -1),
+        };
+        let payload = format!(
+            "{{\"frozen\":{},\"subspace\":\"{}\",\"layer_band\":\"{}\",\"layer_min\":{},\"layer_max\":{},\"lr_scale\":{:.2},\"neuron_top_k\":{:.2},\"directive\":\"{}\",\"train_now_seq\":{}}}\n",
+            if self.frozen { "true" } else { "false" },
+            SUBSPACE_KEYS[self.subspace_idx],
+            BAND_KEYS[self.band_idx],
+            lmin,
+            lmax,
+            self.lr_scale,
+            TOPK_VALS[self.topk_idx],
+            json_escape(&self.directive),
+            self.train_now_seq,
+        );
+        let tmp = format!("{}.tmp.{}", steer_path, std::process::id());
+        if fs::write(&tmp, &payload).is_ok() {
+            let _ = fs::rename(&tmp, steer_path);
+        }
+        let ev = format!(
+            "{{\"ev\":\"user_steer\",\"reason\":\"{}\",\"frozen\":{},\"subspace\":\"{}\",\"band\":\"{}\",\"lr_scale\":{:.2},\"top_k\":\"{}\",\"directive\":\"{}\",\"train_seq\":{}}}\n",
+            json_escape(reason),
+            if self.frozen { 1 } else { 0 },
+            SUBSPACE_LBLS[self.subspace_idx],
+            BAND_LBLS[self.band_idx],
+            self.lr_scale,
+            TOPK_LBLS[self.topk_idx],
+            json_escape(&self.directive),
+            self.train_now_seq,
+        );
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(events_path) {
+            let _ = f.write_all(ev.as_bytes());
+        }
     }
 }
 
@@ -498,8 +635,22 @@ impl MonitorState {
             "canary_rollback" => {
                 let sig = json_str(line, "sig").unwrap_or_else(|| String::from("degen"));
                 let gnum = json_num(line, "gen").unwrap_or(0.0) as i32;
-                self.push_feed(2, format!("[{:5.0}s] CANARY ROLLBACK -> gen={} (auto-reverted: {})",
+                self.push_feed(2, format!("[{:5.0}s] ROLLBACK -> gen={} ({})",
                     self.elapsed_s, gnum, sig));
+            }
+            "user_steer" => {
+                let rsn = json_str(line, "reason").unwrap_or_else(|| String::from("steer"));
+                let sub = json_str(line, "subspace").unwrap_or_else(|| String::from("AUTO"));
+                let bnd = json_str(line, "band").unwrap_or_else(|| String::from("AUTO"));
+                let lr = json_num(line, "lr_scale").unwrap_or(1.0);
+                let frz = json_num(line, "frozen").unwrap_or(0.0) as i32;
+                let dir = json_str(line, "directive").unwrap_or_default();
+                let d_txt = if dir.is_empty() { String::new() } else { format!(" | \"{}\"", dir) };
+                self.push_feed(3, format!("[{:5.0}s] STEER[{}] {} sub={} band={} lr={:.2}x{}",
+                    self.elapsed_s, rsn, if frz > 0 { "FROZEN" } else { "ARMED" }, sub, bnd, lr, d_txt));
+            }
+            "steer_frozen" => {
+                self.push_feed(2, format!("[{:5.0}s] WEIGHTS FROZEN (manual [x] lock skipped weight edit)", self.elapsed_s));
             }
             "mastery_confirmed" => {
                 let sig = json_str(line, "sig").unwrap_or_else(|| String::from("lesson"));
@@ -1047,6 +1198,7 @@ fn render_all(
     mon: &MonitorState,
     th: &ThoughtState,
     ws: &WeightsSnap,
+    steer: &SteerState,
     tab: ViewTab,
     filter: FilterMode,
     sort: SortMode,
@@ -1139,8 +1291,8 @@ fn render_all(
     }
 
     // Exact line accounting so total emitted lines == rows (zero vertical overflow, zero scrolling off top!):
-    //   Top border (1) + Title (1) + HW (1) + optional Summary (0|1) + Body Top Rule (1) + Body Bottom Rule (1) + Keys (1) + Bottom Border (1)
-    let hdr_overhead = if compact_hdr { 7 } else { 8 };
+    //   Top border (1) + Title (1) + HW (1) + optional Summary (0|1) + Body Top Rule (1) + Body Bottom Rule (1) + Steer Bar (1) + Keys (1) + Bottom Border (1)
+    let hdr_overhead = if compact_hdr { 8 } else { 9 };
     let body_rows = rows.saturating_sub(hdr_overhead).max(3);
     let (l_tot, l_chg, l_max, g_stats) = layer_and_group_stats(ws);
     let wlist = filtered_sorted(ws, filter, sort);
@@ -1511,8 +1663,35 @@ fn render_all(
         }
     }
 
+    if steer.input_mode {
+        let prompt_line = format!("STEER> {}_   [Enter: Apply+Train | Esc: Cancel | Ctrl-U: Clear]", steer.input_buf);
+        push_row(&mut buf, "\x1b[1;33m", &prompt_line, inner_w);
+    } else {
+        let dir_disp = if steer.directive.is_empty() {
+            String::from("(none -- press [i] to steer)")
+        } else {
+            format!("\"{}\"", steer.directive)
+        };
+        let msg_part = if steer.status_msg.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", steer.status_msg)
+        };
+        let steer_line = format!(
+            "STEER [{}] Sub:{} Lyr:{} LR:{:.2}x TopK:{} | Dir: {}{}",
+            if steer.frozen { "FROZEN" } else { "ARMED" },
+            SUBSPACE_LBLS[steer.subspace_idx],
+            BAND_LBLS[steer.band_idx],
+            steer.lr_scale,
+            TOPK_LBLS[steer.topk_idx],
+            dir_disp,
+            msg_part,
+        );
+        let steer_col = if steer.frozen { "\x1b[1;31m" } else if !steer.directive.is_empty() { "\x1b[1;32m" } else { "\x1b[0;36m" };
+        push_row(&mut buf, steer_col, &steer_line, inner_w);
+    }
     push_row(&mut buf, "\x1b[0;37m",
-        "Keys: [0] All-in-One [1] Monitor [2] Reasoning [3] Weights [Tab] Cycle | [j/k] Scroll [f] Filter [s] Sort [p] Pause [q] Quit",
+        "[0-3/Tab]View [j/k]Scr [i]Steer [c]Clr [w]Sub [l]Lyr [+/-]LR [n]TopK [x]Frz [t]Train [u]Undo [q]Quit",
         inner_w);
     push_rule_final(&mut buf, "╚", "═", "╝", inner_w, oneshot);
     if !oneshot { buf.push_str("\x1b[J"); }
@@ -1540,6 +1719,7 @@ fn main() {
     let events_path = format!("{}/live_events.jsonl", live_dir);
     let stream_path = format!("{}/live_thought.stream", live_dir);
     let weights_path = format!("{}/weights_state.json", live_dir);
+    let steer_path = format!("{}/rsi_steer.json", live_dir);
 
     unsafe {
         signal(SIGINT, on_sig);
@@ -1552,6 +1732,7 @@ fn main() {
     let mut mon = MonitorState::new();
     let mut th = ThoughtState::new();
     let mut ws = WeightsSnap::empty();
+    let mut steer = SteerState::load(&steer_path);
     let mut tab = ViewTab::AllInOne;
     let mut filter = FilterMode::All;
     let mut sort = SortMode::CumDelta;
@@ -1643,35 +1824,146 @@ fn main() {
             prev_rows = rows;
         }
         render_all(
-            &mon, &th, &ws, tab, filter, sort, paused, scroll, tick,
+            &mon, &th, &ws, &steer, tab, filter, sort, paused, scroll, tick,
             srv_up, jev_up, gpu, ram, cols, rows, oneshot,
         );
         if oneshot { break; }
         tick = tick.wrapping_add(1);
 
         if let Some(ch) = poll_key(90) {
-            match ch {
-                b'q' | b'Q' | 3 => break,
-                b'0' => { tab = ViewTab::AllInOne; scroll = 0; }
-                b'1' => { tab = ViewTab::Monitor; scroll = 0; }
-                b'2' => { tab = ViewTab::Reasoning; scroll = 0; }
-                b'3' => { tab = ViewTab::Weights; scroll = 0; }
-                b'\t' => { tab = tab.next(); scroll = 0; }
-                b'p' | b'P' => paused = !paused,
-                b'j' | b'J' => {
-                    if tab == ViewTab::Reasoning { scroll = scroll.saturating_sub(3); }
-                    else { scroll = scroll.saturating_add(1); }
+            if steer.input_mode {
+                match ch {
+                    3 => break,
+                    27 => {
+                        // Esc: cancel input (drain any trailing ANSI escape bytes like arrows)
+                        while poll_key(5).is_some() {}
+                        steer.input_mode = false;
+                        steer.input_buf.clear();
+                        steer.status_msg = String::from("cancelled");
+                    }
+                    10 | 13 => {
+                        let trimmed = steer.input_buf.trim().to_string();
+                        steer.directive = trimmed.clone();
+                        steer.input_mode = false;
+                        steer.input_buf.clear();
+                        if !trimmed.is_empty() {
+                            steer.train_now_seq = steer.train_now_seq.saturating_add(1);
+                            steer.status_msg = format!("steering queued (#{})", steer.train_now_seq);
+                            steer.save(&steer_path, &events_path, "directive_train");
+                        } else {
+                            steer.status_msg = String::from("directive cleared");
+                            steer.save(&steer_path, &events_path, "directive_clear");
+                        }
+                    }
+                    127 | 8 => {
+                        steer.input_buf.pop();
+                    }
+                    21 => {
+                        steer.input_buf.clear();
+                    }
+                    32..=126 => {
+                        if steer.input_buf.len() < 240 {
+                            steer.input_buf.push(ch as char);
+                        }
+                    }
+                    _ => {}
                 }
-                b'k' | b'K' => {
-                    if tab == ViewTab::Reasoning { scroll = scroll.saturating_add(3); }
-                    else { scroll = scroll.saturating_sub(1); }
+            } else {
+                match ch {
+                    b'q' | b'Q' | 3 => break,
+                    b'0' => { tab = ViewTab::AllInOne; scroll = 0; }
+                    b'1' => { tab = ViewTab::Monitor; scroll = 0; }
+                    b'2' => { tab = ViewTab::Reasoning; scroll = 0; }
+                    b'3' => { tab = ViewTab::Weights; scroll = 0; }
+                    b'\t' => { tab = tab.next(); scroll = 0; }
+                    b'p' | b'P' => paused = !paused,
+                    b'j' | b'J' => {
+                        if tab == ViewTab::Reasoning { scroll = scroll.saturating_sub(3); }
+                        else { scroll = scroll.saturating_add(1); }
+                    }
+                    b'k' | b'K' => {
+                        if tab == ViewTab::Reasoning { scroll = scroll.saturating_add(3); }
+                        else { scroll = scroll.saturating_sub(1); }
+                    }
+                    b'g' => scroll = if tab == ViewTab::Reasoning { 99999 } else { 0 },
+                    b'G' => scroll = if tab == ViewTab::Reasoning { 0 } else { 99999 },
+                    b'f' | b'F' => { filter = filter.next(); scroll = 0; }
+                    b's' | b'S' => { sort = sort.next(); scroll = 0; }
+                    b'r' | b'R' => { ws = load_weights(&weights_path, port); last_poll = Instant::now(); steer.status_msg = String::from("refreshed"); }
+                    b'i' | b'I' | b':' => {
+                        steer.input_mode = true;
+                        steer.input_buf = steer.directive.clone();
+                        steer.status_msg.clear();
+                    }
+                    b'c' | b'C' => {
+                        steer.directive.clear();
+                        steer.status_msg = String::from("directive cleared");
+                        steer.save(&steer_path, &events_path, "clear_directive");
+                    }
+                    b'w' | b'W' => {
+                        steer.subspace_idx = (steer.subspace_idx + 1) % SUBSPACE_KEYS.len();
+                        steer.status_msg = format!("subspace={}", SUBSPACE_LBLS[steer.subspace_idx]);
+                        steer.save(&steer_path, &events_path, "subspace");
+                    }
+                    b'l' | b'L' => {
+                        steer.band_idx = (steer.band_idx + 1) % BAND_KEYS.len();
+                        steer.status_msg = format!("band={}", BAND_LBLS[steer.band_idx]);
+                        steer.save(&steer_path, &events_path, "layer_band");
+                    }
+                    b'+' | b'=' => {
+                        steer.lr_scale = ((steer.lr_scale + 0.25) * 100.0).round() / 100.0;
+                        if steer.lr_scale > 2.50 { steer.lr_scale = 2.50; }
+                        steer.status_msg = format!("lr={:.2}x", steer.lr_scale);
+                        steer.save(&steer_path, &events_path, "lr_up");
+                    }
+                    b'-' | b'_' => {
+                        steer.lr_scale = ((steer.lr_scale - 0.25) * 100.0).round() / 100.0;
+                        if steer.lr_scale < 0.25 { steer.lr_scale = 0.25; }
+                        steer.status_msg = format!("lr={:.2}x", steer.lr_scale);
+                        steer.save(&steer_path, &events_path, "lr_down");
+                    }
+                    b'n' | b'N' => {
+                        steer.topk_idx = (steer.topk_idx + 1) % TOPK_VALS.len();
+                        steer.status_msg = format!("topK={}", TOPK_LBLS[steer.topk_idx]);
+                        steer.save(&steer_path, &events_path, "neuron_topk");
+                    }
+                    b'x' | b'X' => {
+                        steer.frozen = !steer.frozen;
+                        steer.status_msg = if steer.frozen { String::from("WEIGHTS FROZEN") } else { String::from("WEIGHTS ARMED") };
+                        steer.save(&steer_path, &events_path, if steer.frozen { "freeze" } else { "unfreeze" });
+                    }
+                    b't' | b'T' => {
+                        if steer.frozen {
+                            steer.status_msg = String::from("unfreeze [x] first");
+                        } else {
+                            steer.train_now_seq = steer.train_now_seq.saturating_add(1);
+                            steer.status_msg = format!("train #{} queued", steer.train_now_seq);
+                            steer.save(&steer_path, &events_path, "train_now");
+                        }
+                    }
+                    b'u' | b'U' => {
+                        let _ = post_rsi_http(port, "{\"op\":\"rsi_lock\",\"timeout_ms\":10000}");
+                        let rb = post_rsi_http(port, "{\"op\":\"rollback_gen\"}");
+                        let _ = post_rsi_http(port, "{\"op\":\"rsi_unlock\"}");
+                        if let Some(body) = rb {
+                            if body.contains("\"ok\":true") {
+                                let g = json_num(&body, "committed_gens").unwrap_or(0.0) as i32;
+                                steer.status_msg = format!("UNDO -> gen={}", g);
+                                let ev = format!("{{\"ev\":\"canary_rollback\",\"sig\":\"tui_manual_undo\",\"gen\":{}}}\n", g);
+                                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&events_path) {
+                                    let _ = f.write_all(ev.as_bytes());
+                                }
+                                ws = load_weights(&weights_path, port);
+                                last_poll = Instant::now();
+                            } else {
+                                steer.status_msg = String::from("undo: busy or no prev gen");
+                            }
+                        } else {
+                            steer.status_msg = String::from("undo: :8200 unreachable");
+                        }
+                    }
+                    _ => {}
                 }
-                b'g' => scroll = if tab == ViewTab::Reasoning { 99999 } else { 0 },
-                b'G' => scroll = if tab == ViewTab::Reasoning { 0 } else { 99999 },
-                b'f' | b'F' => { filter = filter.next(); scroll = 0; }
-                b's' | b'S' => { sort = sort.next(); scroll = 0; }
-                b'r' | b'R' => { ws = load_weights(&weights_path, port); last_poll = Instant::now(); }
-                _ => {}
             }
         }
     }
