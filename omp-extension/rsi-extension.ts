@@ -74,6 +74,7 @@ let postCommitFailStreak = 0;
 let lrCooldownTurns = 0;
 let trainingInFlight = false;
 let activeRsiJob: Promise<void> | null = null;
+let turnToolCallCount = 0;
 const seenToolCallIds = new Set<string>();
 let diskMirrorQueue: Promise<void> = Promise.resolve();
 
@@ -554,10 +555,62 @@ function detectUserCorrection(prompt: string): string | null {
     "not working", "you missed", "wrong ", "incorrect", "crashed", "incoherent",
     "never happens", "stopped working", "regression", "fix that", "made a mistake",
     "failed with", "error[e",
+    "didn't even call", "did not call", "didn't call", "never called",
+    "didn't run", "did not run", "never ran", "call the tool", "use the tool",
+    "hallucinat", "fake tool", "pretend", "nothing happened", "doesn't exist",
+    "not created", "actually run", "actually create",
   ];
   for (const p of patterns) {
     if (low.includes(p)) return p.trim();
   }
+  return null;
+}
+
+function promptRequestsAction(prompt: string): boolean {
+  const low = ` ${prompt.toLowerCase()} `;
+  const verbs = [
+    " make ", " create ", " mkdir ", " run ", " execute ", " fix ", " edit ",
+    " write ", " delete ", " remove ", " move ", " copy ", " build ", " compile ",
+    " test ", " install ", " read ", " check ", " inspect ", " list ", " show ",
+    " rename ", " patch ", " update ", " add ", " touch ", " git ",
+  ];
+  for (const v of verbs) {
+    if (low.includes(v)) return true;
+  }
+  return false;
+}
+
+function detectHallucinatedToolCall(userPrompt: string, answerText: string, toolCallsInTurn: number): string | null {
+  if (toolCallsInTurn > 0) return null;
+  const raw = answerText || "";
+  const low = raw.toLowerCase();
+  if (!low.trim()) return null;
+
+  // 1. Raw leaked tool-invocation markup inside prose
+  if (
+    low.includes("<|content_invoke_tool_json|>") ||
+    low.includes("<tool_call>") ||
+    /\{"name"\s*:\s*"(bash|read|write|edit|grep|find)"/.test(low)
+  ) {
+    return "hallucinated_leaked_tool_markup";
+  }
+
+  // 2. Fenced shell command block paired with execution/completion claim while 0 tools ran
+  const hasShellFence = /```(?:bash|sh|zsh|shell)\b/.test(low);
+  const hasExecClaim =
+    /\b(done|created|now exists|exists on disk|creating|actually creating|ran|executed|fixed|updated|edited|wrote|deleted|installed|built|compiled|successfully)\b/.test(low);
+  if (hasShellFence && (hasExecClaim || promptRequestsAction(userPrompt))) {
+    return "hallucinated_fenced_cmd_exec";
+  }
+
+  // 3. Explicit completion claim on an imperative user request with 0 tool calls
+  if (
+    promptRequestsAction(userPrompt) &&
+    /\b(done:|now exists|exists on disk|i created|i have created|i ran|i executed|i fixed|i edited|i updated|i wrote|successfully created|successfully ran|folder created|directory created|file created)\b/.test(low)
+  ) {
+    return "hallucinated_unexecuted_action";
+  }
+
   return null;
 }
 
@@ -1700,7 +1753,14 @@ export default function rsiExtension(pi: any) {
       target = [...openRegrets].sort((a, b) => b.ts - a.ts || b.regretScore - a.regretScore)[0];
     }
 
-    const willCleanTrain = !target && requireFreshFailureOnly && EVERY_TURN_RSI && combinedOut.length >= 24 && lastPrompt.length >= 4;
+    const unverifiedAction = turnToolCallCount === 0 && promptRequestsAction(lastPrompt);
+    const willCleanTrain =
+      !target &&
+      !unverifiedAction &&
+      requireFreshFailureOnly &&
+      EVERY_TURN_RSI &&
+      combinedOut.length >= 24 &&
+      lastPrompt.length >= 4;
     if (!target && !willCleanTrain) return;
 
     const jevState = `Goal: ${lastPrompt.slice(0, 320)}\nOutput: ${combinedOut.slice(0, 560)}`;
@@ -1791,8 +1851,9 @@ export default function rsiExtension(pi: any) {
     const rsiDirective =
       `\n\n[IN-OMP REGRET-DRIVEN RECURSIVE SELF-IMPROVEMENT (LIVE VRAM + ASYNC NVMe MIRROR)]\n` +
       `You improve your own weights in real time on 127.0.0.1:${PORT} from the regrets of your mistakes.\n` +
+      `- CRITICAL TOOL EXECUTION RULE: Whenever the user asks you to create, modify, read, run, build, or inspect anything on disk, you MUST emit a real native tool call (bash, read, write, edit, grep, find) BEFORE writing any prose or <•••> answer. NEVER output a markdown \`\`\`bash\`\`\` code block and claim 'Done' or 'exists' without actually invoking the tool and observing its tool result.\n` +
       `- Always verify code, paths, shaders, and builds with OMP's real tools (cargo check/build/test, bash, read).\n` +
-      `- Every compiler/tool error, policy block, and user correction is logged automatically as an explicit mistake regret (rho) and trained in real time between turns as soon as your recovery tool succeeds. You can also call \`rsi_learn_and_commit\` directly as a native tool call (NEVER via bash).\n` +
+      `- Every compiler/tool error, policy block, hallucinated tool call, and user correction is logged automatically as an explicit mistake regret (rho) and trained in real time between turns. You can also call \`rsi_learn_and_commit\` directly as a native tool call (NEVER via bash).\n` +
       `- Call \`rsi_regrets\` or \`rsi_weights_status\` directly as native tool calls (NEVER via bash) to inspect your regret ledger and live VRAM weight diffs.` +
       regretBlock;
 
@@ -1804,26 +1865,59 @@ export default function rsiExtension(pi: any) {
 
   // 2. Capture REAL tool failures & passing verifications from `tool_result`
   pi.on("tool_result", async (event: any) => {
+    turnToolCallCount++;
     ingestToolOutcome(event);
   });
 
-  // 3. Track assistant reasoning + catch policy-blocked toolResults + REAL-TIME INTER-TURN ADJUSTMENT!
+  // 3. Track assistant reasoning + catch policy-blocked toolResults + catch HALLUCINATED tool calls + REAL-TIME RSI!
   pi.on("turn_end", async (event: any) => {
     const msg = event?.message;
+    let msgHadToolCall = false;
     if (msg && msg.content) {
+      if (Array.isArray(msg.content)) {
+        for (const blk of msg.content) {
+          if (blk && typeof blk === "object") {
+            const bt = (blk as Record<string, unknown>).type;
+            if (bt === "toolCall" || bt === "tool_use" || bt === "tool-call") {
+              msgHadToolCall = true;
+            }
+          }
+        }
+      }
       const { text, thinking } = extractTextFromContent(msg.content);
       if (thinking) lastAssistantThinking = thinking;
       if (text) lastAssistantAnswer = text;
     }
     if (Array.isArray(event?.toolResults)) {
       for (const tr of event.toolResults) {
+        turnToolCallCount++;
         ingestToolOutcome(tr);
       }
     }
+    if (msgHadToolCall && turnToolCallCount === 0) {
+      turnToolCallCount = 1;
+    }
+
+    // Catch hallucinated tool calls (e.g., prose ```bash``` block claiming "Done / exists" with 0 real tool calls!)
+    // so they are NEVER reinforced as clean turns and instead trigger immediate High-Regret surgery!
+    const hallucSig = detectHallucinatedToolCall(lastPrompt, lastAssistantAnswer, turnToolCallCount);
+    if (hallucSig) {
+      const reg = recordRegret({
+        kind: "tool_error",
+        sourceTool: "hallucinated_tool_call",
+        signature: hallucSig,
+        taskGoal: lastPrompt || "Execute action via real native tool call",
+        mistakeTrace: `${lastAssistantThinking}\n${lastAssistantAnswer}`,
+        errorOutput: `CRITICAL HALLUCINATION (${hallucSig}): claimed action/wrote shell code block in prose with 0 real tool calls. Must emit a real native tool call (bash/write/edit/read) BEFORE any final prose response!`,
+      });
+      turnNewRegretIds.push(reg.id);
+    }
+
     // EVERY TURN in OMP drives unconstrained 3-Eval Integrated-Loop RSI (2p -> 3p -> 4p BEFORE weights change).
     // Server-side `rsi_lock` + rolling heartbeat is acquired synchronously (<20ms) and defers Slot 0 until
     // Slot 1 completes all 3 evals + ZO + commit + unlock, preventing OMP's 30,000ms hook timeout!
     await triggerEveryTurnRsi("IMMEDIATE-INTEGRATED-LOOP-RSI", true, true);
+    turnToolCallCount = 0;
   });
 
   // 4. Final catch-all at agent_end: wait briefly if an unconstrained RSI job is finishing, or launch one for open regrets
