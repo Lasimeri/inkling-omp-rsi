@@ -817,7 +817,7 @@ fn main() {
         }
     }
 
-    let root = PathBuf::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi");
+    let root = PathBuf::from("/media/1TB-NVMe/inkling-omp-rsi");
     let events_path = root.join("runs/live/live_events.jsonl");
 
     if oneshot {

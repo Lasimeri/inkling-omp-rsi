@@ -1,8 +1,8 @@
 # Inkling-OMP-RSI: Complete Engineering Dossier & Session Notes (2026-11-28)
 
 **Repository:** `https://github.com/Lasimeri/inkling-omp-rsi.git` (HTTPS, branch `main`)  
-**Workspace Root:** `/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/`  
-**Upstream Base:** `/media/1TB-NVMe/RSI-Inkling/` (`eelbaz/Recursive-Self-Improving-Loopers`, commit `765453d`, custom `vendor/llama.cpp`)  
+**Workspace Root:** `/media/1TB-NVMe/inkling-omp-rsi/` (self-contained NVMe repo; local `vendor/llama.cpp` + local immutable `models/Inkblot-2-mini-Q4_0.gguf`, zero NFS/RAID1 runtime dependency)  
+**Upstream Reference:** `eelbaz/Recursive-Self-Improving-Loopers` (`commit 765453d`, integrated into local `vendor/llama.cpp`)  
 **Hardware:** NVIDIA RTX 3090 Ti (`24,564 MiB` GDDR6X VRAM, `1,008 GB/s`), AMD Ryzen 7 5800X (8 physical cores / 16 threads), `62.7 GiB` DDR4 RAM, 1 TB NVMe SSD.  
 **Model:** `Inkblot-2-mini-Q4_0` (24-layer Mixture-of-Experts with 12 recurrent looped core layers `L6..L17`, `48` quantized MoE expert tensors, `300` FP32 control/routing/residual/conv tensors = `36,074,496` editable parameters = `137.61 MiB`).
 
@@ -61,11 +61,11 @@ The objective of this entire build was to construct a **single-model, teacher-fr
 
 ## 3. Subsystem Deep Dive & Exact File Map
 
-### 3.1 Custom `llama.cpp` `/rsi` Engine
+### 3.1 Custom `llama.cpp` `/rsi` & Native Integrated-Loop Engine
 - **Source Files:**
-  - `/media/1TB-NVMe/RSI-Inkling/vendor/llama.cpp/tools/server/server-rsi.hpp` (exported to `patches/server-rsi.hpp`)
-  - `/media/1TB-NVMe/RSI-Inkling/vendor/llama.cpp/tools/server/{server-context.cpp,server-context.h,server-queue.cpp,server-task.h,server.cpp}` (exported to `patches/llama-cpp-rsi.patch`)
-  - Symlinked binary: `bin/llama-server -> /media/1TB-NVMe/RSI-Inkling/vendor/llama.cpp/build/bin/llama-server`
+  - `/media/1TB-NVMe/inkling-omp-rsi/vendor/llama.cpp/tools/server/server-rsi.hpp` (exported to `patches/server-rsi.hpp`)
+  - `/media/1TB-NVMe/inkling-omp-rsi/vendor/llama.cpp/src/{llama-graph.h,llama-context.cpp,llama-model.h,llama-model.cpp,models/models.h,models/inkling2-loop.cpp}` + `tools/server/{server-context.cpp,server-context.h,server-queue.cpp,server-task.h,server.cpp}` (exported to `patches/llama-cpp-rsi.patch`)
+  - Symlinked binary: `bin/llama-server -> /media/1TB-NVMe/inkling-omp-rsi/vendor/llama.cpp/build/bin/llama-server`
 - **Editable Parameter Vault (`--scope all`):**
   - `300` FP32 tensors (`36,074,496` parameters, `137.61 MiB`):
     - `156` loop control / gating tensors (`loop_*`)
@@ -115,7 +115,7 @@ The objective of this entire build was to construct a **single-model, teacher-fr
   - `/rsi [status | regrets | train | clear]`
 
 ### 3.3 Async NVMe Disk Mirroring & Immutable Baseline Protection
-- **Immutable Baseline (NEVER modified):** `models/Inkblot-2-mini-Q4_0.gguf` -> `/media/1TB-NVMe/RSI-Inkling/models/Inkblot-2-mini-Q4_0.gguf` (`13.90 GiB`).
+- **Immutable Baseline (NEVER modified):** `models/Inkblot-2-mini-Q4_0.gguf` (local `chmod a-w` NVMe copy, `13.90 GiB`).
 - **Writable Live Mirror:** `models/Inkblot-2-mini-Q4_0.rsi-live.gguf` (`14,922,755,808 B`), initialized as a one-time copy from baseline.
 - **In-Place Patcher (`src/gguf_apply_delta.c` -> `bin/gguf-apply-delta`):**
   - Compiled with `tcc -Wall -Werror -lm`.
@@ -235,18 +235,18 @@ nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv,noheade
 RSI_FORCE_RELOAD=1 omp-rsi-llama --version
 
 # Rebuild llama-server after any future vendor/llama.cpp edit:
-TMPDIR=/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/tmp \
-  cmake --build /media/1TB-NVMe/RSI-Inkling/vendor/llama.cpp/build --target llama-server -j8
+TMPDIR=/media/1TB-NVMe/inkling-omp-rsi/runs/tmp \
+  cmake --build /media/1TB-NVMe/inkling-omp-rsi/vendor/llama.cpp/build --target llama-server -j12
 
 # Rebuild pure-Rust dashboard + C tools (0 warnings):
-/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/src/build.sh
+/media/1TB-NVMe/inkling-omp-rsi/src/build.sh
 ```
 
 ### Environment Tuning Reference
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `INKBLOT_OMP_CTX` | `230400` | Total `Q4_0` GPU KV across 2 slots (`115,200` per slot) |
+| `INKBLOT_OMP_CTX` | `327680` | Total `Q4_0` GPU KV across 2 slots & `60` 4-pass slots (`163,840` per slot) |
 | `INKBLOT_OMP_THREADS` | `8` | Physical CPU cores for `--threads` / `--threads-batch` |
 | `RSI_FORCE_RELOAD` | `0` | Set `1` to force-reload `:8200` onto newest live GGUF |
 | `RSI_EGGROLL_RANK` | `4` | Low-rank outer-product rank `r` for 2D matrix perturbations |
@@ -254,7 +254,7 @@ TMPDIR=/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/tmp \
 | `RSI_ZO_POP_K` | `3` | Antithetic EGGROLL probe pairs per population step |
 | `RSI_SURPRISE_ALPHA` | `0.45` | Weight on bottom-25% highest-surprise tokens (`hard_logprob`) |
 | `RSI_KL_COEF` | `0.04` | Exact reference KL anchor penalty coefficient |
-| `RSI_OPEN_TUI` | `1` | Auto-open unified Pure-Rust Konsole Mission Control (`0` to disable) |
+| `RSI_OPEN_TUI` | `1` | Auto-open unified Pure-Rust Mission Control (`0` to disable) |
 | `OMP_STARTUP_DELAY` | `5` | Settle seconds after calibration idle before exec'ing `omp` |
 
-**Unchanged System Services:** Desktop Xeon Phi 7120A VPU worker (`phi@0.service`) and immutable baseline GGUFs under `/media/1TB-NVMe/RSI-Inkling/models/` were never modified.
+**Unchanged System Services:** Desktop Xeon Phi 7120A VPU worker (`phi@0.service`) and immutable baseline GGUFs were never modified.

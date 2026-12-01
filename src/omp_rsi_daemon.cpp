@@ -515,9 +515,9 @@ struct Config {
     std::string host     = "127.0.0.1";
     int port             = 8200; // Single unified GPU server (Slot 0 = OMP 250K KV, Slot 1 = RSI!)
     int rsi_slot         = 1;
-    std::string work_dir       = "/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live";
-    std::string mirror_gguf    = "/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/models/Inkblot-2-mini-Q4_0.rsi-live.gguf";
-    std::string apply_delta    = "/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/bin/gguf-apply-delta";
+    std::string work_dir       = "/media/1TB-NVMe/inkling-omp-rsi/runs/live";
+    std::string mirror_gguf    = "/media/1TB-NVMe/inkling-omp-rsi/models/Inkblot-2-mini-Q4_0.rsi-live.gguf";
+    std::string apply_delta    = "/media/1TB-NVMe/inkling-omp-rsi/bin/gguf-apply-delta";
     std::string scope          = "all";
     std::string effort   = "0.2";
     int max_gens         = 0;

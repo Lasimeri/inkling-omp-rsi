@@ -442,7 +442,7 @@ static void render(const RsiState *st, const char *events_path, int paused, int 
 }
 
 int main(int argc, char **argv) {
-    const char *events_path = "/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live/live_events.jsonl";
+    const char *events_path = "/media/1TB-NVMe/inkling-omp-rsi/runs/live/live_events.jsonl";
     int oneshot = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--oneshot") == 0) oneshot = 1;

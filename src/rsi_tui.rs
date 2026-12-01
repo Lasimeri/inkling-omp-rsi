@@ -618,7 +618,7 @@ fn render(
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut events_path = String::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live/live_events.jsonl");
+    let mut events_path = String::from("/media/1TB-NVMe/inkling-omp-rsi/runs/live/live_events.jsonl");
     let mut oneshot = false;
     let mut i = 1;
     while i < args.len() {

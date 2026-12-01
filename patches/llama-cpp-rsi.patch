@@ -1,5 +1,215 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index aa0b930..4ede9ac 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3024,7 +3024,8 @@ ggml_cgraph * llama_context::graph_reserve(
+ 
+     auto * res = gf_res_reserve.get();
+ 
+-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
++    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
++    gparams.is_reserve = true;
+ 
+     res->reset();
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 508d055..af20d05 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -901,6 +901,8 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    bool is_reserve = false;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b836366..323bb71 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4245,6 +4245,20 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
+     return model->tensors_by_name;
+ }
+ 
++bool llama_internal_get_loop_info(const llama_model * model, uint32_t * active_passes, uint32_t * default_passes, uint32_t * max_passes, uint32_t * core_start, uint32_t * core_end) {
++    if (!model) {
++        return false;
++    }
++    return model->get_loop_info(active_passes, default_passes, max_passes, core_start, core_end);
++}
++
++bool llama_internal_set_loop_passes(const llama_model * model, uint32_t passes) {
++    if (!model) {
++        return false;
++    }
++    return model->set_loop_passes(passes);
++}
++
+ int32_t llama_model_n_expert(const struct llama_model * model) {
+     return model->hparams.n_expert;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 62fbda6..1031842 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1115,6 +1115,17 @@ struct llama_model {
+     // optional, runs after the scale pass
+     virtual void post_arch_tensors(llama_model_loader &) {}
+ 
++    // runtime integrated recurrent-loop pass control (e.g., inkling2_loop L6..L17 passes)
++    virtual bool get_loop_info(uint32_t * active_passes, uint32_t * default_passes, uint32_t * max_passes, uint32_t * core_start, uint32_t * core_end) const {
++        if (active_passes)  *active_passes  = 0;
++        if (default_passes) *default_passes = 0;
++        if (max_passes)     *max_passes     = 0;
++        if (core_start)     *core_start     = 0;
++        if (core_end)       *core_end       = 0;
++        return false;
++    }
++    virtual bool set_loop_passes(uint32_t) const { return false; }
++
+ protected:
+     llama_model_params params;
+ 
+@@ -1213,3 +1224,5 @@ const char * llm_type_name(llm_type type);
+ // For internal test use
+ // TODO: remove
+ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
++bool llama_internal_get_loop_info(const llama_model * model, uint32_t * active_passes, uint32_t * default_passes, uint32_t * max_passes, uint32_t * core_start, uint32_t * core_end);
++bool llama_internal_set_loop_passes(const llama_model * model, uint32_t passes);
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 1b9455b..bf0feb5 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -21,7 +21,8 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
+         throw std::runtime_error(format("inkling2_loop: invalid loop core [%u, %u) with block size %u, %u passes or gate rank %u for %d layers",
+                 core_start, core_end, block, n_passes, gate_rank, n_phys));
+     }
+-    const size_t n_slot = n_phys + (size_t) (n_passes - 1)*(core_end - core_start);
++    n_passes_max = std::max(n_passes, 4u);
++    const size_t n_slot = n_phys + (size_t) (n_passes_max - 1)*(core_end - core_start);
+     if (n_slot > LLAMA_MAX_LAYERS) {
+         throw std::runtime_error(format("inkling2_loop: %zu cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
+     }
+@@ -73,10 +74,29 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(c
+     return std::make_unique<graph>(params);
+ }
+ 
++namespace {
++// Forces llama_context graph rebuild whenever integrated recurrent pass depth changes at runtime.
++class llm_graph_input_inkling2_loop_passes : public llm_graph_input_i {
++public:
++    llm_graph_input_inkling2_loop_passes(const llama_model_inkling2_loop * m, uint32_t built_passes)
++        : m(m), built_passes(built_passes) {}
++    void set_input(const llama_ubatch *) override {}
++    bool can_reuse(const llm_graph_params &) override {
++        return m->get_active_passes() == built_passes;
++    }
++private:
++    const llama_model_inkling2_loop * m;
++    uint32_t built_passes;
++};
++} // namespace
++
+ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
+     const int start = m.core_start;
+     const int end   = m.core_end;
++    const uint32_t active_passes = params.is_reserve ? m.n_passes_max : m.get_active_passes();
++
++    res->add_input(std::make_unique<llm_graph_input_inkling2_loop_passes>(&m, active_passes));
+ 
+     auto * cur = build_inputs();
+     std::vector<ggml_tensor *> blocks;
+@@ -92,7 +112,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     // every pass starts from the prelude output
+     auto * prelude = cur;
+     const auto prelude_blocks = blocks;
+-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
++    for (uint32_t pass = 0; pass < active_passes; ++pass) {
+         // the bank of the previous pass: its blocks after the first core block, and its output
+         std::vector<ggml_tensor *> bank;
+         ggml_tensor * bank_out = nullptr;
+@@ -118,6 +138,8 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+         res->t_layer_inp[visit++] = cur;
+         cur = build_layer(il, il, cur, blocks);
+     }
+-    GGML_ASSERT(visit == n_layer);
++    const int expected_visits = m.n_phys + (int)(active_passes - 1) * (end - start);
++    GGML_ASSERT(visit == expected_visits);
++    GGML_ASSERT(visit <= n_layer);
+     build_output(cur, blocks);
+ }
+diff --git a/src/models/models.h b/src/models/models.h
+index 85b97dd..843e9e9 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -5,6 +5,7 @@
+ #include "llama-model-loader.h"
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
++#include <atomic>
+ #include <cmath>
+ #include <map>
+ 
+@@ -2703,16 +2704,48 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     void post_arch_tensors(llama_model_loader & ml) override;
++    uint32_t graph_nodes_per_tensor() const override { return 48; }
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_phys(int il) const;
+ 
+-    int      n_phys     = 0;
+-    uint32_t core_start = 0;
+-    uint32_t core_end   = 0;
+-    uint32_t n_passes   = 0;
+-    uint32_t gate_rank  = 0;
+-    bool     varying    = false; // trained for a varying number of passes
++    uint32_t get_active_passes() const {
++        const uint32_t p = runtime_passes.load(std::memory_order_relaxed);
++        const uint32_t hi = n_passes_max > 0 ? n_passes_max : n_passes;
++        if (p == 0) {
++            return n_passes;
++        }
++        return std::max(1u, std::min(p, hi));
++    }
++
++    bool get_loop_info(uint32_t * active_passes, uint32_t * default_passes, uint32_t * max_passes, uint32_t * c_start, uint32_t * c_end) const override {
++        if (active_passes)  *active_passes  = get_active_passes();
++        if (default_passes) *default_passes = n_passes;
++        if (max_passes)     *max_passes     = n_passes_max > 0 ? n_passes_max : n_passes;
++        if (c_start)        *c_start        = core_start;
++        if (c_end)          *c_end          = core_end;
++        return true;
++    }
++
++    bool set_loop_passes(uint32_t passes) const override {
++        const uint32_t hi = n_passes_max > 0 ? n_passes_max : n_passes;
++        if (passes == 0) {
++            runtime_passes.store(0, std::memory_order_relaxed);
++            return true;
++        }
++        const uint32_t clamped = std::max(1u, std::min(passes, hi));
++        runtime_passes.store(clamped, std::memory_order_relaxed);
++        return true;
++    }
++
++    int      n_phys       = 0;
++    uint32_t core_start   = 0;
++    uint32_t core_end     = 0;
++    uint32_t n_passes     = 0;
++    uint32_t n_passes_max = 0;
++    uint32_t gate_rank    = 0;
++    bool     varying      = false; // trained for a varying number of passes
++    mutable std::atomic<uint32_t> runtime_passes{0}; // 0 = use GGUF default n_passes
+ 
+     // indexed by physical layer - core_start
+     std::vector<loop_layer> loop_layers;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a904026..d0e5eae 100644
+index a904026..5c95cf6 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -12,6 +12,7 @@
@@ -70,7 +280,7 @@ index a904026..d0e5eae 100644
                      std::vector<server_slot *> child_slots;
                      if (task.is_parent()) {
                          // try getting free slots for all child tasks
-@@ -3382,6 +3404,337 @@ private:
+@@ -3382,6 +3404,370 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -92,6 +302,8 @@ index a904026..d0e5eae 100644
 +                    if (op == "status") {
 +                        char hbuf[32];
 +                        std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", (unsigned long long)rsi_engine.expert_hash_orig);
++                        uint32_t lp_act = 0, lp_def = 0, lp_max = 0, lp_cs = 0, lp_ce = 0;
++                        bool lp_sup = llama_internal_get_loop_info(model_tgt, &lp_act, &lp_def, &lp_max, &lp_cs, &lp_ce);
 +                        res->data = json{
 +                            {"ok", true},
 +                            {"scope", rsi_engine.scope},
@@ -107,7 +319,37 @@ index a904026..d0e5eae 100644
 +                            {"slot1_busy", slots.size() > 1 ? slots[1].is_processing() : false},
 +                            {"slot1_n_tokens", slots.size() > 1 ? (int64_t)slots[1].prompt.tokens.size() : 0},
 +                            {"rsi_locked", rsi_engine.rsi_lock_active(ggml_time_us())},
++                            {"loop_supported", lp_sup},
++                            {"active_passes", lp_act},
++                            {"default_passes", lp_def},
++                            {"max_passes", lp_max},
++                            {"core_start", lp_cs},
++                            {"core_end", lp_ce},
 +                        };
++                    } else if (op == "set_loop_passes") {
++                        if (any_busy) {
++                            res->data = json{{"ok", false}, {"busy", true}};
++                        } else {
++                            uint32_t want = req.value("passes", (uint32_t)0);
++                            bool clear_slot1 = req.value("clear_slot1", true);
++                            bool ok = llama_internal_set_loop_passes(model_tgt, want);
++                            if (ok && clear_slot1 && slots.size() >= 2 && !slots[1].is_processing()) {
++                                llama_memory_t mem = llama_get_memory(ctx_tgt);
++                                if (mem) llama_memory_seq_rm(mem, 1, -1, -1);
++                                slots[1].prompt.tokens.clear();
++                            }
++                            uint32_t lp_act = 0, lp_def = 0, lp_max = 0, lp_cs = 0, lp_ce = 0;
++                            bool lp_sup = llama_internal_get_loop_info(model_tgt, &lp_act, &lp_def, &lp_max, &lp_cs, &lp_ce);
++                            res->data = json{
++                                {"ok", ok},
++                                {"loop_supported", lp_sup},
++                                {"active_passes", lp_act},
++                                {"default_passes", lp_def},
++                                {"max_passes", lp_max},
++                                {"core_start", lp_cs},
++                                {"core_end", lp_ce},
++                            };
++                        }
 +                    } else if (op == "weights") {
 +                        res->data = rsi_engine.weights_snapshot();
 +                    } else if (op == "kv_snapshot") {
@@ -288,8 +530,8 @@ index a904026..d0e5eae 100644
 +                            res->data = json{{"ok", ok}, {"committed_gens", rsi_engine.committed_gens}, {"delta_path", dp}};
 +                        }
 +                    } else if (op == "rsi_lock") {
-+                        int64_t tmo_ms = req.value("timeout_ms", (int64_t)25000);
-+                        tmo_ms = std::max<int64_t>(2000, std::min<int64_t>(90000, tmo_ms));
++                        int64_t tmo_ms = req.value("timeout_ms", (int64_t)60000);
++                        tmo_ms = std::max<int64_t>(2000, std::min<int64_t>(180000, tmo_ms));
 +                        rsi_engine.rsi_locked = true;
 +                        rsi_engine.rsi_lock_until_us = ggml_time_us() + tmo_ms * 1000LL;
 +                        res->data = json{
@@ -302,6 +544,7 @@ index a904026..d0e5eae 100644
 +                    } else if (op == "rsi_unlock") {
 +                        rsi_engine.rsi_locked = false;
 +                        rsi_engine.rsi_lock_until_us = 0;
++                        llama_internal_set_loop_passes(model_tgt, 0);
 +                        if (slots.size() >= 2 && !slots[1].is_processing()) {
 +                            llama_memory_t mem = llama_get_memory(ctx_tgt);
 +                            if (mem) llama_memory_seq_rm(mem, 1, -1, -1);
@@ -408,7 +651,7 @@ index a904026..d0e5eae 100644
          }
  
          return true;
-@@ -3519,6 +3872,21 @@ private:
+@@ -3519,6 +3905,27 @@ private:
      }
  
      void update_slots() {
@@ -420,17 +663,23 @@ index a904026..d0e5eae 100644
 +            queue_tasks.pop_deferred_task(0);
 +        }
 +        if (rsi_engine.rsi_lock_expired(now_us)) {
-+            SRV_WRN("RSI Slot-0 synchrony lock TTL expired (turn %llu), releasing deferred OMP tasks\n",
++            SRV_WRN("RSI Slot-0 synchrony lock TTL expired (turn %llu), restoring default loop passes & releasing deferred OMP tasks\n",
 +                    (unsigned long long)rsi_engine.turn_seq);
 +            rsi_engine.rsi_locked = false;
 +            rsi_engine.rsi_lock_until_us = 0;
++            llama_internal_set_loop_passes(model_tgt, 0);
++            if (slots.size() >= 2 && !slots[1].is_processing()) {
++                llama_memory_t mem = llama_get_memory(ctx_tgt);
++                if (mem) llama_memory_seq_rm(mem, 1, -1, -1);
++                slots[1].prompt.tokens.clear();
++            }
 +            queue_tasks.pop_deferred_task(0);
 +            queue_tasks.pop_deferred_task(0);
 +        }
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
          int64_t t_start = ggml_time_us();
-@@ -4782,6 +5150,7 @@ private:
+@@ -4782,6 +5189,7 @@ private:
  
          auto accept_special_token = [&](server_slot & slot, llama_token token) {
              return params_base.special ||
@@ -438,7 +687,7 @@ index a904026..d0e5eae 100644
                  slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
          };
  
-@@ -6656,6 +7025,29 @@ void server_routes::init_routes() {
+@@ -6656,6 +7064,29 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

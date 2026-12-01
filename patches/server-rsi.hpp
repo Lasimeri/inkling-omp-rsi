@@ -23,6 +23,14 @@
 
 extern const std::vector<std::pair<std::string, ggml_tensor *>> &
 llama_internal_get_tensor_map(const llama_model * model);
+extern bool llama_internal_get_loop_info(
+    const llama_model * model,
+    uint32_t * active_passes,
+    uint32_t * default_passes,
+    uint32_t * max_passes,
+    uint32_t * core_start,
+    uint32_t * core_end);
+extern bool llama_internal_set_loop_passes(const llama_model * model, uint32_t passes);
 
 struct server_rsi_engine {
     struct editable_param {

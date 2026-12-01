@@ -273,7 +273,7 @@ static void render(const ThoughtState *st, const char *path, int paused, int spi
 }
 
 int main(int argc, char **argv) {
-    const char *path = "/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live/live_thought.stream";
+    const char *path = "/media/1TB-NVMe/inkling-omp-rsi/runs/live/live_thought.stream";
     int oneshot = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--oneshot") == 0) oneshot = 1;

@@ -753,7 +753,7 @@ fn main() {
         }
     }
 
-    let root = PathBuf::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi");
+    let root = PathBuf::from("/media/1TB-NVMe/inkling-omp-rsi");
     let live_dir = root.join("runs/live");
     let _ = fs::create_dir_all(&live_dir);
     let events_path = live_dir.join("live_events.jsonl");

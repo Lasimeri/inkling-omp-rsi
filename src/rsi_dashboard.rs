@@ -426,12 +426,34 @@ impl MonitorState {
             }
             "rollout" => {
                 let s = json_num(line, "s").unwrap_or(0.0) as i32;
+                let eval_idx = json_num(line, "eval_idx").unwrap_or((s + 1) as f64) as i32;
+                let eval_tot = json_num(line, "eval_total").unwrap_or(3.0) as i32;
+                let passes = json_num(line, "passes").unwrap_or(0.0) as i32;
                 let tok = json_num(line, "tok").unwrap_or(0.0) as i32;
                 let ts = json_num(line, "tok_s").unwrap_or(0.0);
+                let lp = json_num(line, "lp").unwrap_or(0.0);
                 let pred = json_str(line, "pred").unwrap_or_else(|| String::from("?"));
                 if ts > 0.0 { self.last_tok_s = ts; }
-                self.push_feed(0, format!("[{:5.0}s] Slot 1 Pass {} -> {} ({} tok @ {:.1} t/s)",
-                    self.elapsed_s, s + 1, pred, tok, ts));
+                if passes > 0 {
+                    self.turn_state = format!("EVAL {}/{} [L6..L17 x{}p] ({} tok @ {:.1} t/s)", eval_idx, eval_tot, passes, tok, ts);
+                    self.push_feed(0, format!("[{:5.0}s] Eval {}/{} [{}p] -> {} ({} tok @ {:.1} t/s, lp={:.3})",
+                        self.elapsed_s, eval_idx, eval_tot, passes, pred, tok, ts, lp));
+                } else {
+                    self.push_feed(0, format!("[{:5.0}s] Slot 1 Pass {} -> {} ({} tok @ {:.1} t/s)",
+                        self.elapsed_s, s + 1, pred, tok, ts));
+                }
+            }
+            "eval_triad_complete" => {
+                let seq = json_num(line, "turn_seq").unwrap_or(0.0) as i32;
+                let n = json_num(line, "evals_completed").unwrap_or(3.0) as i32;
+                let wp = json_num(line, "winner_passes").unwrap_or(4.0) as i32;
+                let lp_p = json_num(line, "loser_passes").unwrap_or(2.0) as i32;
+                let t1 = json_num(line, "eval1_tok").unwrap_or(0.0) as i32;
+                let t2 = json_num(line, "eval2_tok").unwrap_or(0.0) as i32;
+                let t3 = json_num(line, "eval3_tok").unwrap_or(0.0) as i32;
+                self.turn_state = format!("TRIAD {}/3 DONE (win={}p) -- Turn #{} live VRAM ZO", n, wp, seq);
+                self.push_feed(1, format!("[{:5.0}s] TRIAD {}/3 COMPLETE T{} [2p:{}t | 3p:{}t | 4p:{}t] -> win={}p > {}p (editing weights)",
+                    self.elapsed_s, n, seq, t1, t2, t3, wp, lp_p));
             }
             "judge" => {
                 let v = json_num(line, "verdict").unwrap_or(0.0) as i32;
@@ -1049,7 +1071,7 @@ fn render_all(
     let compact_hdr = rows < 22;
     let hash_valid = mon.audit_ok || (!ws.expert_hash.is_empty() && ws.expert_hash != "pending" && ws.expert_hash != "?");
     let hw = format!(
-        ":8200 [{}] 2x200K Unified KV | JEV:{} | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
+        ":8200 [{}] 2x160K 4p-Loop KV | JEV:{} | 3090Ti {:4.1}/{:4.1}G {:3}% {:3}W {:2}C | RAM {:4.1}/{:4.1}G | mmap:{} | NVMe:{} | {}MoE:{}",
         if srv_up { "UP" } else { "DN" }, if jev_up { "CPU" } else { "OFF" },
         gpu.0 / 1024.0, gpu.1 / 1024.0, gpu.2, gpu.3, gpu.4,
         ram.0, ram.1, if mon.mmap_lines == 0 { "OFF" } else { "ON!" }, mon.disk_syncs,
@@ -1373,7 +1395,7 @@ fn render_all(
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut live_dir = String::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live");
+    let mut live_dir = String::from("/media/1TB-NVMe/inkling-omp-rsi/runs/live");
     let mut port: u16 = 8200;
     let mut oneshot = false;
     let mut i = 1;

@@ -641,7 +641,7 @@ fn load_snapshot(json_path: &str, port: u16) -> WeightsSnap {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut json_path = String::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live/weights_state.json");
+    let mut json_path = String::from("/media/1TB-NVMe/inkling-omp-rsi/runs/live/weights_state.json");
     let mut port: u16 = 8200;
     let mut oneshot = false;
     let mut i = 1;

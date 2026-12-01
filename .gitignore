@@ -1,4 +1,5 @@
-# Ignore model weights, runtime artifacts, and compiled binaries
+# Ignore model weights, vendored llama.cpp build tree, runtime artifacts, and compiled binaries
+vendor/
 models/*.gguf
 models/*.gguf.*
 runs/
@@ -8,6 +9,8 @@ bin/rsi-dashboard
 bin/rsi-tui
 bin/rsi-thought-tui
 bin/rsi-weights-tui
+bin/rsi-crypto-bench
+bin/rsi-crypto-tui
 bin/gguf-apply-delta
 *.rsidelta
 *.log

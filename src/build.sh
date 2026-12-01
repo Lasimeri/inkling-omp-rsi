@@ -5,7 +5,7 @@ export TMPDIR="$root/runs/tmp"
 mkdir -p "$TMPDIR" "$root/bin"
 
 g++ -O3 -std=c++17 -Wall -Wextra -Werror \
-  -I/media/1TB-NVMe/RSI-Inkling/vendor/llama.cpp/vendor \
+  -I"$root/vendor/llama.cpp/vendor" \
   "$root/src/omp_rsi_daemon.cpp" \
   -o "$root/bin/omp-rsi-daemon"
 

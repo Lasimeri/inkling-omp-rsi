@@ -365,7 +365,7 @@ fn render(st: &ThoughtState, tick: usize, scroll_up: usize, cols: usize, rows: u
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut stream_path = String::from("/media/1TB-NVMe/RSI-Inkling/inkling-omp-rsi/runs/live/live_thought.stream");
+    let mut stream_path = String::from("/media/1TB-NVMe/inkling-omp-rsi/runs/live/live_thought.stream");
     let mut oneshot = false;
     let mut i = 1;
     while i < args.len() {
